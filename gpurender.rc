@@ -1,0 +1,118 @@
+// gpurender.rc - GPU Render resources
+#include <windows.h>
+#include "resource.h"
+
+LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_US
+
+IDD_GPURENDER_PANEL DIALOGEX 0, 0, 217, 296
+STYLE DS_SETFONT | WS_CHILD | WS_VISIBLE
+FONT 8, "MS Sans Serif"
+BEGIN
+    LTEXT   "GPU Render 1.0", IDC_STATIC, 7, 6, 203, 10
+    LTEXT   "Ray tracing, path tracing, V-Ray, denoiser", IDC_STATIC, 7, 18, 203, 10
+    LTEXT   "", IDC_DEVICE, 7, 32, 203, 10
+    CONTROL "Render on CPU (for comparison)", IDC_FORCE_CPU, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 7, 45, 203, 10
+    LTEXT   "Antialiasing (samples per side):", IDC_STATIC, 7, 62, 120, 10
+    CONTROL "", IDC_AA_EDIT, "CustEdit", WS_TABSTOP, 140, 60, 30, 10
+    CONTROL "", IDC_AA_SPIN, "SpinnerControl", 0x0, 171, 60, 7, 10
+    LTEXT   "Max reflection/refraction depth:", IDC_STATIC, 7, 76, 120, 10
+    CONTROL "", IDC_DEPTH_EDIT, "CustEdit", WS_TABSTOP, 140, 74, 30, 10
+    CONTROL "", IDC_DEPTH_SPIN, "SpinnerControl", 0x0, 171, 74, 7, 10
+    LTEXT   "Area light samples (soft shadows):", IDC_STATIC, 7, 90, 130, 10
+    CONTROL "", IDC_LS_EDIT, "CustEdit", WS_TABSTOP, 140, 88, 30, 10
+    CONTROL "", IDC_LS_SPIN, "SpinnerControl", 0x0, 171, 88, 7, 10
+    CONTROL "Global illumination (bounce light, sky)", IDC_GI, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 7, 104, 203, 10
+    LTEXT   "   Diffuse bounces:", IDC_STATIC, 7, 120, 120, 10
+    CONTROL "", IDC_GIB_EDIT, "CustEdit", WS_TABSTOP, 140, 118, 30, 10
+    CONTROL "", IDC_GIB_SPIN, "SpinnerControl", 0x0, 171, 118, 7, 10
+    LTEXT   "   Paths per AA sample (less noise):", IDC_STATIC, 7, 134, 130, 10
+    CONTROL "", IDC_GIP_EDIT, "CustEdit", WS_TABSTOP, 140, 132, 30, 10
+    CONTROL "", IDC_GIP_SPIN, "SpinnerControl", 0x0, 171, 132, 7, 10
+    LTEXT   "   Sky light multiplier:", IDC_STATIC, 7, 148, 120, 10
+    CONTROL "", IDC_SKY_EDIT, "CustEdit", WS_TABSTOP, 140, 146, 30, 10
+    CONTROL "", IDC_SKY_SPIN, "SpinnerControl", 0x0, 171, 146, 7, 10
+    LTEXT   "Noise threshold (GPU, 0 = off):", IDC_STATIC, 7, 164, 130, 10
+    CONTROL "", IDC_NOISE_EDIT, "CustEdit", WS_TABSTOP, 140, 162, 30, 10
+    CONTROL "", IDC_NOISE_SPIN, "SpinnerControl", 0x0, 171, 162, 7, 10
+    LTEXT   "Max texture size (pixels, 0 = full):", IDC_STATIC, 7, 178, 130, 10
+    CONTROL "", IDC_TEX_EDIT, "CustEdit", WS_TABSTOP, 140, 176, 30, 10
+    CONTROL "", IDC_TEX_SPIN, "SpinnerControl", 0x0, 171, 176, 7, 10
+    CONTROL "Always render in buckets (less GPU memory)", IDC_BUCKETS, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 7, 192, 203, 10
+    LTEXT   "Exposure (stops, + = brighter):", IDC_STATIC, 7, 208, 130, 10
+    CONTROL "", IDC_EXPO_EDIT, "CustEdit", WS_TABSTOP, 140, 206, 30, 10
+    CONTROL "", IDC_EXPO_SPIN, "SpinnerControl", 0x0, 171, 206, 7, 10
+    CONTROL "Denoise, strength:", IDC_DENOISE, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 7, 222, 120, 10
+    CONTROL "", IDC_DN_EDIT, "CustEdit", WS_TABSTOP, 140, 220, 30, 10
+    CONTROL "", IDC_DN_SPIN, "SpinnerControl", 0x0, 171, 220, 7, 10
+    LTEXT   "Nothing rendered yet.", IDC_INFO, 7, 236, 203, 56
+END
+
+IDD_PBR_PANEL DIALOGEX 0, 0, 217, 150
+STYLE DS_SETFONT | WS_CHILD | WS_VISIBLE
+FONT 8, "MS Sans Serif"
+BEGIN
+    LTEXT   "Base Color:", IDC_STATIC, 7, 8, 60, 10
+    CONTROL "", IDC_PBR_BASE_SWATCH, "ColorSwatch", 0x0, 80, 6, 40, 12
+    CONTROL "None", IDC_PBR_BASE_MAP, "CustButton", WS_TABSTOP, 126, 6, 84, 12
+
+    LTEXT   "Metallic:", IDC_STATIC, 7, 24, 60, 10
+    CONTROL "", IDC_PBR_METAL_EDIT, "CustEdit", WS_TABSTOP, 80, 22, 32, 10
+    CONTROL "", IDC_PBR_METAL_SPIN, "SpinnerControl", 0x0, 113, 22, 7, 10
+    CONTROL "None", IDC_PBR_METAL_MAP, "CustButton", WS_TABSTOP, 126, 21, 84, 12
+
+    LTEXT   "Roughness:", IDC_STATIC, 7, 40, 60, 10
+    CONTROL "", IDC_PBR_ROUGH_EDIT, "CustEdit", WS_TABSTOP, 80, 38, 32, 10
+    CONTROL "", IDC_PBR_ROUGH_SPIN, "SpinnerControl", 0x0, 113, 38, 7, 10
+    CONTROL "None", IDC_PBR_ROUGH_MAP, "CustButton", WS_TABSTOP, 126, 37, 84, 12
+
+    LTEXT   "Normal map:", IDC_STATIC, 7, 56, 60, 10
+    CONTROL "", IDC_PBR_NORMAL_EDIT, "CustEdit", WS_TABSTOP, 80, 54, 32, 10
+    CONTROL "", IDC_PBR_NORMAL_SPIN, "SpinnerControl", 0x0, 113, 54, 7, 10
+    CONTROL "None", IDC_PBR_NORMAL_MAP, "CustButton", WS_TABSTOP, 126, 53, 84, 12
+    CONTROL "Flip green (DirectX normal maps)", IDC_PBR_FLIPGREEN, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 80, 68, 130, 10
+
+    LTEXT   "Emission:", IDC_STATIC, 7, 85, 40, 10
+    CONTROL "", IDC_PBR_EMIT_SWATCH, "ColorSwatch", 0x0, 46, 83, 30, 12
+    CONTROL "", IDC_PBR_EMIT_EDIT, "CustEdit", WS_TABSTOP, 80, 85, 32, 10
+    CONTROL "", IDC_PBR_EMIT_SPIN, "SpinnerControl", 0x0, 113, 85, 7, 10
+    CONTROL "None", IDC_PBR_EMIT_MAP, "CustButton", WS_TABSTOP, 126, 84, 84, 12
+
+    LTEXT   "Opacity:", IDC_STATIC, 7, 101, 60, 10
+    CONTROL "", IDC_PBR_OPAC_EDIT, "CustEdit", WS_TABSTOP, 80, 99, 32, 10
+    CONTROL "", IDC_PBR_OPAC_SPIN, "SpinnerControl", 0x0, 113, 99, 7, 10
+    CONTROL "None", IDC_PBR_OPAC_MAP, "CustButton", WS_TABSTOP, 126, 98, 84, 12
+
+    LTEXT   "Transmission (glass):", IDC_STATIC, 7, 117, 72, 10
+    CONTROL "", IDC_PBR_TRANS_EDIT, "CustEdit", WS_TABSTOP, 80, 115, 32, 10
+    CONTROL "", IDC_PBR_TRANS_SPIN, "SpinnerControl", 0x0, 113, 115, 7, 10
+    LTEXT   "IOR:", IDC_STATIC, 128, 117, 20, 10
+    CONTROL "", IDC_PBR_IOR_EDIT, "CustEdit", WS_TABSTOP, 150, 115, 32, 10
+    CONTROL "", IDC_PBR_IOR_SPIN, "SpinnerControl", 0x0, 183, 115, 7, 10
+
+    LTEXT   "Rendered by GPU Render; the Material Editor shows a preview.", IDC_STATIC, 7, 134, 203, 10
+END
+
+STRINGTABLE
+BEGIN
+    IDS_LIBDESCRIPTION  "GPU Render (CUDA) renderer"
+    IDS_CLASS_NAME      "GPU Render"
+    IDS_PANEL_TITLE     "GPU Render"
+    IDS_PBR_CLASS_NAME  "GPU PBR Material"
+    IDS_PBR_PARAMS      "PBR Parameters"
+    IDS_PBR_P_BASE      "Base Color"
+    IDS_PBR_P_BASEMAP   "Base Color Map"
+    IDS_PBR_P_METAL     "Metallic"
+    IDS_PBR_P_METALMAP  "Metallic Map"
+    IDS_PBR_P_ROUGH     "Roughness"
+    IDS_PBR_P_ROUGHMAP  "Roughness Map"
+    IDS_PBR_P_NORMALMAP "Normal Map"
+    IDS_PBR_P_NORMALSTR "Normal Strength"
+    IDS_PBR_P_FLIPGREEN "Flip Green"
+    IDS_PBR_P_EMIT      "Emission Color"
+    IDS_PBR_P_EMITSTR   "Emission Strength"
+    IDS_PBR_P_EMITMAP   "Emission Map"
+    IDS_PBR_P_OPACITY   "Opacity"
+    IDS_PBR_P_OPACMAP   "Opacity Map"
+    IDS_PBR_P_TRANS     "Transmission"
+    IDS_PBR_P_IOR       "IOR"
+END

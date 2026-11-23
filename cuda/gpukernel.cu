@@ -1,0 +1,846 @@
+/**********************************************************************
+    gpukernel.cu - GPU Render CUDA back end (gpurender_cuda.dll)
+
+    Built with CUDA 8.0 + VS2015 for Fermi (sm_20, Quadro 6000).
+    Runs the same tracing code as the CPU renderer (rtcore.h) on every
+    CUDA device; each device gets a full copy of the scene.
+
+    Rendering is progressive and adaptive:
+      - Each device owns an interleaved set of 16-row strips. When the
+        frame buffers would not fit in GPU memory (very large images),
+        the image is split into row bands ("buckets") instead, and the
+        devices take bands from a shared queue.
+      - It renders its pixels in passes: 1 sample per pixel first (a
+        quick preview of the whole frame), then more per pass.
+      - A pixel stops once its noise estimate is below the threshold or
+        it has all its samples, so flat areas finish early and the time
+        goes to noisy ones.
+      - Every launch is sized from the measured speed to take ~50 ms,
+        far inside the Windows display-driver timeout (2 s).
+ **********************************************************************/
+#include <cuda_runtime.h>
+#include <stdio.h>
+#include <string.h>
+#include <math.h>
+#include <vector>
+#include <string>
+#include <thread>
+#include <atomic>
+#include <mutex>
+#include <chrono>
+
+#include "../grc_api.h"
+
+#define GRC_EXPORT extern "C" __declspec(dllexport)
+
+static const int kStripRows = 16;
+
+//---------------------------------------------------------------------
+// Kernel: one adaptive pass over a segment of a device's rows.
+//---------------------------------------------------------------------
+struct PassParams
+{
+    int width, aa, total, chunk, minSamples;
+    float threshold;              // 0 = no adaptive stopping
+    int r0, nrows;                // segment, in the device's own row numbering
+    const int* rowMap;            // own row -> image row
+    float* accum;                 // per pixel rgba sums
+    float* lumSq;                 // per pixel sum of squared luminance
+    int* count;                   // per pixel samples taken
+    unsigned char* done;          // per pixel finished flag
+    int* activeCounter;           // pixels that took samples in this launch
+    int* stillActive;             // pixels not finished after this launch
+};
+
+__global__ void __launch_bounds__(128)
+AdaptivePass(RtScene s, PassParams p)
+{
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int r = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= p.width || r >= p.nrows) return;
+    int li = p.r0 + r;
+    size_t idx = (size_t)li * p.width + x;
+    if (p.done[idx]) return;
+
+    int y = p.rowMap[li];
+    int n = p.count[idx];
+    int e = n + p.chunk < p.total ? n + p.chunk : p.total;
+    float* acc = p.accum + idx * 4;
+    float a0 = acc[0], a1 = acc[1], a2 = acc[2], a3 = acc[3];
+    float sq = p.lumSq[idx];
+
+    for (int k = n; k < e; k++)
+    {
+        float sm[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        rtRenderSamples(s, x, y, p.aa, k, k + 1, sm);
+        a0 += sm[0]; a1 += sm[1]; a2 += sm[2]; a3 += sm[3];
+        float l = 0.3f * sm[0] + 0.59f * sm[1] + 0.11f * sm[2];
+        sq += l * l;
+    }
+    atomicAdd(p.activeCounter, 1);
+    acc[0] = a0; acc[1] = a1; acc[2] = a2; acc[3] = a3;
+    p.lumSq[idx] = sq;
+    p.count[idx] = e;
+
+    bool finished = e >= p.total;
+    if (!finished && p.threshold > 0.0f && e >= p.minSamples)
+    {
+        // Standard error of the pixel's mean brightness.
+        float inv = 1.0f / e;
+        float mean = (0.3f * a0 + 0.59f * a1 + 0.11f * a2) * inv;
+        float var = sq * inv - mean * mean;
+        float se = sqrtf((var > 0.0f ? var : 0.0f) * inv);
+        finished = se <= p.threshold * (mean > 0.05f ? mean : 0.05f);
+    }
+    if (finished) p.done[idx] = 1;
+    else atomicAdd(p.stillActive, 1);
+}
+
+//---------------------------------------------------------------------
+// Device scene upload
+//---------------------------------------------------------------------
+namespace {
+
+struct DeviceScene
+{
+    std::vector<void*> allocs;
+    RtScene scene;
+
+    ~DeviceScene()
+    {
+        for (size_t i = 0; i < allocs.size(); i++)
+            cudaFree(allocs[i]);
+    }
+
+    template <class T>
+    bool Upload(const T* host, size_t count, const T*& dev)
+    {
+        dev = NULL;
+        if (!host || count == 0) return true;
+        void* p = NULL;
+        if (cudaMalloc(&p, count * sizeof(T)) != cudaSuccess) return false;
+        allocs.push_back(p);
+        if (cudaMemcpy(p, host, count * sizeof(T), cudaMemcpyHostToDevice) != cudaSuccess) return false;
+        dev = (const T*)p;
+        return true;
+    }
+
+    bool Build(const RtScene& h)
+    {
+        scene = h;
+        return Upload(h.tris, h.numTris, scene.tris)
+            && Upload(h.shade, h.numTris, scene.shade)
+            && Upload(h.uvs, h.uvs ? h.numTris : 0, scene.uvs)
+            && Upload(h.colors, h.colors ? h.numTris : 0, scene.colors)
+            && Upload(h.nodes, h.numNodes, scene.nodes)
+            && Upload(h.materials, h.numMaterials, scene.materials)
+            && Upload(h.lights, h.numLights, scene.lights)
+            && Upload(h.procOps, h.numProcOps, scene.procOps)
+            && Upload(h.objects, h.numObjects, scene.objects)
+            && Upload(h.emitTris, h.numEmit, scene.emitTris)
+            && Upload(h.emitCdf, h.numEmit > 0 ? (size_t)h.numEmit + 1 : 0, scene.emitCdf)
+            && Upload(h.iesData, h.numIesData, scene.iesData)
+            && Upload(h.textures, h.numTextures, scene.textures)
+            && Upload(h.texels, h.numTexels, scene.texels)
+            && Upload(h.envTexels, h.envTexels ? (size_t)h.envW * h.envH * 3 : 0, scene.envTexels)
+            && Upload(h.envMarginal, h.envCdfW > 0 ? (size_t)h.envCdfH + 1 : 0, scene.envMarginal)
+            && Upload(h.envConditional, h.envCdfW > 0 ? (size_t)h.envCdfH * (h.envCdfW + 1) : 0,
+                      scene.envConditional);
+    }
+};
+
+// A copy of (part of) a device's frame buffer for the main thread.
+struct Snapshot
+{
+    std::vector<int> rows;            // image rows, in buffer order
+    std::vector<float> accum;         // rgba sums
+    std::vector<int> count;           // samples per pixel
+    bool final;                       // last snapshot of these rows
+};
+
+// Results a device shares with the main thread.
+struct DeviceShare
+{
+    std::mutex lock;
+    std::vector<Snapshot> pending;    // not yet composed
+    bool finished;                    // worker done
+    long long samplesBase;            // pixel-samples of completed bands
+    long long samplesDone;            // progress (finished pixels count as complete)
+    long long samplesTaken;           // actually rendered, completed bands
+    DeviceShare() : finished(false), samplesBase(0), samplesDone(0), samplesTaken(0) {}
+
+    // Queues a snapshot. A non-final snapshot replaces an older non-final
+    // one of the same rows (only the latest view of a band matters).
+    void Push(Snapshot& s)
+    {
+        std::lock_guard<std::mutex> l(lock);
+        if (!pending.empty() && !pending.back().final && pending.back().rows == s.rows)
+            pending.pop_back();
+        pending.push_back(Snapshot());
+        pending.back().rows.swap(s.rows);
+        pending.back().accum.swap(s.accum);
+        pending.back().count.swap(s.count);
+        pending.back().final = s.final;
+    }
+};
+
+struct Job
+{
+    const RtScene* scene;
+    int width, height, aa, total;
+    float threshold;
+    int devices;
+    std::vector<DeviceShare*> shares;
+    std::vector<std::vector<int> > ownRows;   // progressive mode: interleaved strips per device
+    bool buckets;
+    int bandRows, numBands;
+    std::atomic<int> nextBand;
+    std::atomic<bool> abort;
+    std::mutex errLock;
+    std::string error;
+
+    void Fail(int device, const char* what, cudaError_t e)
+    {
+        std::lock_guard<std::mutex> lock(errLock);
+        if (error.empty())
+        {
+            char buf[512];
+            cudaDeviceProp prop;
+            const char* name = (cudaGetDeviceProperties(&prop, device) == cudaSuccess) ? prop.name : "?";
+            _snprintf(buf, sizeof(buf), "GPU %d (%s): %s failed: %s", device, name, what,
+                      e == cudaSuccess ? "unknown" : cudaGetErrorString(e));
+            buf[sizeof(buf) - 1] = 0;
+            error = buf;
+        }
+        abort = true;
+    }
+};
+
+template <class T>
+static bool DevAlloc(std::vector<void*>& allocs, T*& p, size_t count)
+{
+    p = NULL;
+    if (cudaMalloc((void**)&p, (count ? count : 1) * sizeof(T)) != cudaSuccess) return false;
+    allocs.push_back(p);
+    return cudaMemset(p, 0, (count ? count : 1) * sizeof(T)) == cudaSuccess;
+}
+
+typedef std::chrono::high_resolution_clock Clock;
+
+// Device memory per pixel of frame buffer: accum (16) + lumSq (4) + count (4) + done (1).
+static const size_t kBytesPerPixel = 25;
+
+// Bytes the scene takes on a device.
+static size_t SceneBytes(const RtScene& h)
+{
+    size_t b = 0;
+    b += (size_t)h.numTris * (sizeof(RtTri) + sizeof(RtTriShade));
+    if (h.uvs) b += (size_t)h.numTris * sizeof(RtTriUV);
+    if (h.colors) b += (size_t)h.numTris * sizeof(RtTriColor);
+    b += (size_t)h.numNodes * sizeof(RtBVHNode);
+    b += (size_t)h.numMaterials * sizeof(RtMaterial);
+    b += (size_t)h.numLights * sizeof(RtLight);
+    b += (size_t)h.numProcOps * sizeof(RtProcOp) + (size_t)h.numObjects * sizeof(RtObject);
+    b += (size_t)h.numEmit * (sizeof(int) + sizeof(float)) + (size_t)h.numIesData * sizeof(float);
+    b += (size_t)h.numTextures * sizeof(RtTexture);
+    b += (size_t)h.numTexels * sizeof(unsigned int);
+    if (h.envTexels) b += (size_t)h.envW * h.envH * 3 * sizeof(float);
+    if (h.envCdfW > 0) b += ((size_t)h.envCdfH + 1 + (size_t)h.envCdfH * (h.envCdfW + 1)) * sizeof(float);
+    return b;
+}
+
+// Frame buffers on one device, reused for each band.
+struct FrameBuffers
+{
+    int* dRowMap; float* dAccum; float* dLumSq; int* dCount; unsigned char* dDone; int* dCounters;
+};
+
+// Renders a set of image rows to completion (adaptive, progressive),
+// sharing snapshots along the way. Returns false on error or abort.
+static bool RenderRows(Job* job, int device, DeviceScene& ds, FrameBuffers& fb,
+                       const std::vector<int>& rows, double& rate)
+{
+    DeviceShare& share = *job->shares[device];
+    const int width = job->width;
+    const int nOwned = (int)rows.size();
+    const size_t nPix = (size_t)nOwned * width;
+    cudaError_t e;
+
+    cudaMemcpy(fb.dRowMap, &rows[0], nOwned * sizeof(int), cudaMemcpyHostToDevice);
+    cudaMemset(fb.dAccum, 0, nPix * 4 * sizeof(float));
+    cudaMemset(fb.dLumSq, 0, nPix * sizeof(float));
+    cudaMemset(fb.dCount, 0, nPix * sizeof(int));
+    cudaMemset(fb.dDone, 0, nPix);
+
+    PassParams p;
+    p.width = width; p.aa = job->aa; p.total = job->total;
+    p.threshold = job->threshold;
+    p.minSamples = job->total / 8 > 8 ? job->total / 8 : (job->total < 8 ? job->total : 8);
+    p.rowMap = fb.dRowMap; p.accum = fb.dAccum; p.lumSq = fb.dLumSq; p.count = fb.dCount; p.done = fb.dDone;
+    p.activeCounter = fb.dCounters; p.stillActive = fb.dCounters + 1;
+
+    const double targetMs = 50.0;
+    int chunk = 1;                   // samples per pixel this pass
+    Clock::time_point lastSnap = Clock::now();
+    Snapshot snap;
+    std::vector<unsigned char> hDone;
+    bool finished = false;
+    double prevWork = 0.0;           // pixel-samples of the previous launch
+
+    while (!job->abort && !finished)
+    {
+        // One pass over all rows, in segments of about targetMs.
+        int counters[2] = { 0, 0 };
+        cudaMemset(fb.dCounters + 1, 0, sizeof(int));
+        for (int r0 = 0; r0 < nOwned && !job->abort; )
+        {
+            // Size assuming every pixel in the segment is still active
+            // (the worst case), growing at most 2x per launch.
+            int nrows;
+            if (rate <= 0.0) nrows = 1;
+            else
+            {
+                double fit = targetMs * rate / ((double)width * chunk);
+                double cap = prevWork > 0.0 ? 2.0 * prevWork / ((double)width * chunk) : fit;
+                if (fit > cap) fit = cap;
+                nrows = fit < 1.0 ? 1 : (int)fit;
+            }
+            if (nrows > nOwned - r0) nrows = nOwned - r0;
+
+            p.r0 = r0; p.nrows = nrows; p.chunk = chunk;
+            cudaMemset(fb.dCounters, 0, sizeof(int));
+            dim3 block(32, 4);
+            dim3 grid((width + block.x - 1) / block.x, (nrows + block.y - 1) / block.y);
+            Clock::time_point t0 = Clock::now();
+            AdaptivePass<<<grid, block>>>(ds.scene, p);
+            e = cudaGetLastError();
+            if (e == cudaSuccess) e = cudaDeviceSynchronize();
+            if (e != cudaSuccess) { job->Fail(device, "rendering", e); return false; }
+            double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            cudaMemcpy(counters, fb.dCounters, sizeof(int), cudaMemcpyDeviceToHost);
+
+            double work = (double)counters[0] * chunk;
+            if (counters[0] > 0)
+            {
+                double r = work / (ms > 0.01 ? ms : 0.01);
+                rate = rate > 0.0 ? (r < 2.0 * rate ? r : 2.0 * rate) : r;
+            }
+            prevWork = (double)nrows * width * chunk;
+            r0 += nrows;
+        }
+        if (job->abort) return false;
+        cudaMemcpy(&counters[1], fb.dCounters + 1, sizeof(int), cudaMemcpyDeviceToHost);
+        finished = counters[1] == 0;
+
+        // Bigger passes once the preview is up.
+        chunk = chunk * 2 > 16 ? 16 : chunk * 2;
+
+        // Share a snapshot for the display (not too often: it's a copy
+        // of the whole buffer), and always at the end.
+        double sinceSnap = std::chrono::duration<double, std::milli>(Clock::now() - lastSnap).count();
+        if (finished || sinceSnap > 700.0)
+        {
+            snap.rows = rows;
+            snap.accum.resize(nPix * 4); snap.count.resize(nPix); hDone.resize(nPix);
+            e = cudaMemcpy(&snap.accum[0], fb.dAccum, nPix * 4 * sizeof(float), cudaMemcpyDeviceToHost);
+            if (e == cudaSuccess) e = cudaMemcpy(&snap.count[0], fb.dCount, nPix * sizeof(int), cudaMemcpyDeviceToHost);
+            if (e == cudaSuccess) e = cudaMemcpy(&hDone[0], fb.dDone, nPix, cudaMemcpyDeviceToHost);
+            if (e != cudaSuccess) { job->Fail(device, "reading back the image", e); return false; }
+            long long done = 0, taken = 0;
+            for (size_t i = 0; i < nPix; i++)
+            {
+                done += hDone[i] ? job->total : snap.count[i];
+                taken += snap.count[i];
+            }
+            snap.final = finished;
+            {
+                std::lock_guard<std::mutex> l(share.lock);
+                share.samplesDone = share.samplesBase + done;
+                if (finished)
+                {
+                    share.samplesBase += (long long)nPix * job->total;
+                    share.samplesTaken += taken;
+                }
+            }
+            share.Push(snap);
+            lastSnap = Clock::now();
+        }
+    }
+    return !job->abort;
+}
+
+// One host thread per device.
+void DeviceWorker(Job* job, int device)
+{
+    DeviceShare& share = *job->shares[device];
+    struct Done { DeviceShare& s; ~Done() { std::lock_guard<std::mutex> l(s.lock); s.finished = true; } } done = { share };
+
+    cudaError_t e = cudaSetDevice(device);
+    if (e != cudaSuccess) { job->Fail(device, "cudaSetDevice", e); return; }
+
+    // The kernel spills registers to local memory; on Fermi that is
+    // cached in L1, so give L1 the larger share (48 KB).
+    cudaFuncSetCacheConfig(AdaptivePass, cudaFuncCachePreferL1);
+
+    DeviceScene ds;
+    if (!ds.Build(*job->scene)) { job->Fail(device, "uploading the scene (out of GPU memory?)", cudaGetLastError()); return; }
+
+    const int width = job->width;
+    int maxRows = job->buckets ? job->bandRows : (int)job->ownRows[device].size();
+    if (maxRows <= 0) return;
+    const size_t nPix = (size_t)maxRows * width;
+
+    std::vector<void*> allocs;
+    struct Cleanup { std::vector<void*>& a; ~Cleanup() { for (size_t i = 0; i < a.size(); i++) cudaFree(a[i]); } } cleanup = { allocs };
+    FrameBuffers fb;
+    if (!DevAlloc(allocs, fb.dRowMap, maxRows) || !DevAlloc(allocs, fb.dAccum, nPix * 4) ||
+        !DevAlloc(allocs, fb.dLumSq, nPix) || !DevAlloc(allocs, fb.dCount, nPix) ||
+        !DevAlloc(allocs, fb.dDone, nPix) || !DevAlloc(allocs, fb.dCounters, 2))
+    {
+        job->Fail(device, "allocating the frame buffers (out of GPU memory?)", cudaGetLastError());
+        return;
+    }
+
+    double rate = 0.0;               // active pixel-samples per ms, kept across bands
+    if (!job->buckets)
+    {
+        RenderRows(job, device, ds, fb, job->ownRows[device], rate);
+        return;
+    }
+
+    // Bucket mode: take row bands from the shared queue until none are left.
+    std::vector<int> rows;
+    for (;;)
+    {
+        int b = job->nextBand++;
+        if (b >= job->numBands || job->abort) break;
+        int y0 = b * job->bandRows;
+        int y1 = y0 + job->bandRows < job->height ? y0 + job->bandRows : job->height;
+        rows.clear();
+        for (int y = y0; y < y1; y++) rows.push_back(y);
+        if (!RenderRows(job, device, ds, fb, rows, rate)) break;
+    }
+}
+
+} // namespace
+
+//---------------------------------------------------------------------
+// Exports
+//---------------------------------------------------------------------
+GRC_EXPORT int __cdecl grcApiVersion()
+{
+    return GRC_API_VERSION;
+}
+
+GRC_EXPORT int __cdecl grcDeviceCount()
+{
+    int n = 0;
+    if (cudaGetDeviceCount(&n) != cudaSuccess) return 0;
+    return n;
+}
+
+GRC_EXPORT int __cdecl grcDeviceInfo(int index, GrcDeviceInfo* out)
+{
+    cudaDeviceProp p;
+    if (!out || cudaGetDeviceProperties(&p, index) != cudaSuccess) return 0;
+    memset(out, 0, sizeof(*out));
+    strncpy(out->name, p.name, sizeof(out->name) - 1);
+    out->ccMajor = p.major;
+    out->ccMinor = p.minor;
+    out->multiprocessors = p.multiProcessorCount;
+    out->memBytes = p.totalGlobalMem;
+    return 1;
+}
+
+GRC_EXPORT int __cdecl grcRender(const RtScene* scene, int width, int height, int aaGrid,
+                                 float noiseThreshold, const GrcOptions* options,
+                                 float* rgba, GrcProgressFn progress, void* user,
+                                 char* err, int errLen, GrcRenderStats* stats)
+{
+    if (err && errLen > 0) err[0] = 0;
+    if (stats) memset(stats, 0, sizeof(*stats));
+    int devices = grcDeviceCount();
+    if (devices <= 0 || !scene || !rgba || width <= 0 || height <= 0)
+    {
+        if (err && errLen > 0) _snprintf(err, errLen, "No CUDA device available.");
+        return GRC_ERROR;
+    }
+
+    Job job;
+    job.scene = scene;
+    job.width = width;
+    job.height = height;
+    job.aa = aaGrid < 1 ? 1 : aaGrid;
+    job.total = rtSamplesPerPixel(*scene, job.aa);
+    job.threshold = noiseThreshold > 0.0f ? noiseThreshold : 0.0f;
+    job.devices = devices;
+    job.abort = false;
+    job.nextBand = 0;
+
+    // Memory: the scene goes to every device; the frame buffers must fit
+    // in what is left. Whole-frame progressive rendering needs a buffer
+    // for each device's share of the image; bucket mode only one band.
+    const double MB = 1024.0 * 1024.0;
+    size_t sceneBytes = SceneBytes(*scene);
+    size_t minFree = (size_t)-1;
+    for (int d = 0; d < devices; d++)
+    {
+        size_t fr = 0, tot = 0;
+        if (cudaSetDevice(d) == cudaSuccess && cudaMemGetInfo(&fr, &tot) == cudaSuccess && fr < minFree)
+            minFree = fr;
+    }
+    if (minFree == (size_t)-1) minFree = 0;
+    const size_t reserve = 160u * 1024u * 1024u;      // context, kernel stacks, driver
+    if (sceneBytes + reserve + 16u * 1024u * 1024u > minFree)
+    {
+        if (err && errLen > 0)
+            _snprintf(err, errLen, "Scene needs %.0f MB of GPU memory, only %.0f MB free. Lower the texture size limit.",
+                      sceneBytes / MB, minFree / MB);
+        return GRC_ERROR;
+    }
+    // Frame buffers may use up to 60% of what remains, at most 1.5 GB.
+    double avail = (double)(minFree - sceneBytes - reserve) * 0.6;
+    if (avail > 1536.0 * MB) avail = 1536.0 * MB;
+
+    // Progressive: interleaved 16-row strips, strip k goes to device k % devices.
+    job.ownRows.resize(devices);
+    for (int y = 0; y < height; y++)
+        job.ownRows[(y / kStripRows) % devices].push_back(y);
+    size_t maxOwn = 0;
+    for (int d = 0; d < devices; d++)
+        if (job.ownRows[d].size() > maxOwn) maxOwn = job.ownRows[d].size();
+    double progressiveBytes = (double)maxOwn * width * kBytesPerPixel;
+
+    int mode = options ? options->bucketMode : 0;
+    job.buckets = mode == 1 || progressiveBytes > avail;
+    if (job.buckets)
+    {
+        // Bands of about a million pixels (or what fits): enough of them
+        // that the GPUs stay evenly busy to the end, and the image fills
+        // in steadily.
+        int fitRows = (int)(avail / ((double)width * kBytesPerPixel));
+        int rows = options && options->bucketRows > 0 ? options->bucketRows : 1024 * 1024 / width;
+        if (rows < 16) rows = 16;
+        if (rows > fitRows) rows = fitRows;
+        if (rows < 1)
+        {
+            if (err && errLen > 0)
+                _snprintf(err, errLen, "Image is too wide for GPU memory (%d pixels).", width);
+            return GRC_ERROR;
+        }
+        if (rows > height) rows = height;
+        job.bandRows = rows;
+        job.numBands = (height + rows - 1) / rows;
+    }
+    else
+    {
+        job.bandRows = 0;
+        job.numBands = 0;
+    }
+    if (stats)
+    {
+        stats->buckets = job.buckets ? job.numBands : 0;
+        stats->bandRows = job.bandRows;
+        stats->sceneMB = sceneBytes / MB;
+        stats->frameMB = (job.buckets ? (double)job.bandRows * width * kBytesPerPixel : progressiveBytes) / MB;
+        stats->freeMB = minFree / MB;
+    }
+
+    std::vector<DeviceShare> shares(devices);
+    for (int d = 0; d < devices; d++) job.shares.push_back(&shares[d]);
+
+    std::vector<unsigned char> rowVersion(height, 0);
+    std::vector<std::thread> threads;
+    for (int d = 0; d < devices; d++)
+        threads.push_back(std::thread(DeviceWorker, &job, d));
+
+    const long long totalWork = (long long)width * height * job.total;
+    Clock::time_point lastCompose = Clock::now();
+    bool aborted = false;
+    long long samplesDone = 0;
+    for (;;)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+        bool allFinished = true;
+        bool anyPending = false, anyFinal = false;
+        samplesDone = 0;
+        for (int d = 0; d < devices; d++)
+        {
+            std::lock_guard<std::mutex> l(shares[d].lock);
+            allFinished = allFinished && shares[d].finished;
+            anyPending = anyPending || !shares[d].pending.empty();
+            for (size_t i = 0; i < shares[d].pending.size(); i++)
+                anyFinal = anyFinal || shares[d].pending[i].final;
+            samplesDone += shares[d].samplesDone;
+        }
+        bool stop = allFinished || job.abort;
+
+        // Compose snapshots into the image the caller shows: finished
+        // bands right away (their buffers get reused), others every 0.7 s.
+        double since = std::chrono::duration<double, std::milli>(Clock::now() - lastCompose).count();
+        if (anyPending && (since > 700.0 || stop || anyFinal))
+        {
+            for (int d = 0; d < devices; d++)
+            {
+                std::vector<Snapshot> list;
+                {
+                    std::lock_guard<std::mutex> l(shares[d].lock);
+                    list.swap(shares[d].pending);
+                }
+                for (size_t k = 0; k < list.size(); k++)
+                {
+                    const Snapshot& sn = list[k];
+                    for (size_t li = 0; li < sn.rows.size(); li++)
+                    {
+                        int y = sn.rows[li];
+                        const float* src = &sn.accum[li * width * 4];
+                        const int* cnt = &sn.count[li * width];
+                        float* dst = rgba + (size_t)y * width * 4;
+                        for (int x = 0; x < width; x++)
+                        {
+                            float inv = cnt[x] > 0 ? 1.0f / cnt[x] : 0.0f;
+                            dst[x * 4 + 0] = src[x * 4 + 0] * inv;
+                            dst[x * 4 + 1] = src[x * 4 + 1] * inv;
+                            dst[x * 4 + 2] = src[x * 4 + 2] * inv;
+                            dst[x * 4 + 3] = src[x * 4 + 3] * inv;
+                        }
+                        rowVersion[y] = (unsigned char)(rowVersion[y] == 255 ? 1 : rowVersion[y] + 1);
+                    }
+                }
+            }
+            lastCompose = Clock::now();
+        }
+
+        int progressRows = (int)((double)samplesDone / (double)totalWork * height);
+        if (progress && !progress(user, rgba, &rowVersion[0], progressRows))
+        {
+            job.abort = true;
+            aborted = true;
+        }
+        if (stop || aborted)
+        {
+            // Make sure nothing queued after the last look is lost.
+            bool left = false;
+            for (int d = 0; d < devices && !left; d++)
+            {
+                std::lock_guard<std::mutex> l(shares[d].lock);
+                left = !shares[d].pending.empty();
+            }
+            if (left && !aborted && allFinished) continue;
+            break;
+        }
+    }
+    for (size_t i = 0; i < threads.size(); i++)
+        threads[i].join();
+
+    if (stats)
+    {
+        stats->totalSamples = (double)totalWork;
+        long long taken = 0;
+        for (int d = 0; d < devices; d++) taken += shares[d].samplesTaken;
+        stats->samplesTaken = (double)taken;
+    }
+
+    if (!job.error.empty())
+    {
+        // After an error (e.g. a driver reset) the CUDA context is
+        // unusable; reset every device so the next render starts clean.
+        for (int d = 0; d < devices; d++)
+        {
+            cudaSetDevice(d);
+            cudaDeviceReset();
+        }
+        if (err && errLen > 0)
+        {
+            strncpy(err, job.error.c_str(), errLen - 1);
+            err[errLen - 1] = 0;
+        }
+        return GRC_ERROR;
+    }
+    return aborted ? GRC_ABORTED : GRC_OK;
+}
+
+//---------------------------------------------------------------------
+// Denoiser on the GPU (same filter as denoise.cpp, one device)
+//---------------------------------------------------------------------
+namespace {
+
+__device__ __forceinline__ float DnLum(const float* c) { return 0.3f * c[0] + 0.59f * c[1] + 0.11f * c[2]; }
+
+__global__ void DnPrep(const float* rgba, const float* albedo, float* col, int n)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    for (int c = 0; c < 3; c++) col[i * 3 + c] = rgba[i * 4 + c] / albedo[i * 3 + c];
+}
+
+__global__ void DnGrad(const float* depth, float* grad, int w, int h)
+{
+    int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= w || y >= h) return;
+    size_t p = (size_t)y * w + x;
+    float z = depth[p], m = 0.0f;
+    if (z >= 0.0f)
+    {
+        const int dx[4] = { 1, -1, 0, 0 }, dy[4] = { 0, 0, 1, -1 };
+        for (int k = 0; k < 4; k++)
+        {
+            int xx = x + dx[k], yy = y + dy[k];
+            if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+            float zq = depth[(size_t)yy * w + xx];
+            if (zq < 0.0f) continue;
+            float d = fabsf(zq - z);
+            if (d > m && d < 0.1f * z) m = d;
+        }
+    }
+    grad[p] = m;
+}
+
+__global__ void DnVar(const float* col, float* var, int w, int h)
+{
+    int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= w || y >= h) return;
+    float s = 0.0f, s2 = 0.0f; int n = 0;
+    for (int dy = -1; dy <= 1; dy++)
+        for (int dx = -1; dx <= 1; dx++)
+        {
+            int xx = x + dx, yy = y + dy;
+            if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+            float l = DnLum(&col[((size_t)yy * w + xx) * 3]);
+            s += l; s2 += l * l; n++;
+        }
+    float m = s / n;
+    float v = s2 / n - m * m;
+    var[(size_t)y * w + x] = v > 0.0f ? v : 0.0f;
+}
+
+__global__ void DnAtrous(const float* in, float* out, const float* varIn, float* varOut,
+                         const float* normal, const float* depth, const float* albedo, const float* dgrad,
+                         int w, int h, int step)
+{
+    int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= w || y >= h) return;
+    const float k[5] = { 1.0f / 16, 1.0f / 4, 3.0f / 8, 1.0f / 4, 1.0f / 16 };
+    const float sigmaL = 4.0f, sigmaZ = 1.0f;
+    size_t p = (size_t)y * w + x;
+    float zp = depth[p];
+    float n0 = normal[p * 3], n1 = normal[p * 3 + 1], n2 = normal[p * 3 + 2];
+    float a0 = albedo[p * 3], a1 = albedo[p * 3 + 1], a2 = albedo[p * 3 + 2];
+    float lp = DnLum(&in[p * 3]);
+
+    float vsum = 0.0f, vw = 0.0f;
+    for (int dy = -1; dy <= 1; dy++)
+        for (int dx = -1; dx <= 1; dx++)
+        {
+            int xx = x + dx, yy = y + dy;
+            if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+            float kk = (dx == 0 ? 0.5f : 0.25f) * (dy == 0 ? 0.5f : 0.25f);
+            vsum += varIn[(size_t)yy * w + xx] * kk; vw += kk;
+        }
+    float lumScale = 1.0f / (sigmaL * sqrtf(vsum / vw) + 1e-4f);
+
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, wsum = 0.0f, var = 0.0f;
+    for (int j = -2; j <= 2; j++)
+    {
+        int yy = y + j * step;
+        if (yy < 0 || yy >= h) continue;
+        for (int i = -2; i <= 2; i++)
+        {
+            int xx = x + i * step;
+            if (xx < 0 || xx >= w) continue;
+            size_t q = (size_t)yy * w + xx;
+            float wgt = k[i + 2] * k[j + 2];
+            if (q != p)
+            {
+                float zq = depth[q];
+                if ((zp < 0.0f) != (zq < 0.0f)) continue;
+                float e = fabsf(lp - DnLum(&in[q * 3])) * lumScale;
+                if (zp >= 0.0f)
+                {
+                    float nd = n0 * normal[q * 3] + n1 * normal[q * 3 + 1] + n2 * normal[q * 3 + 2];
+                    if (nd <= 0.0f) continue;
+                    nd *= nd; nd *= nd; nd *= nd; nd *= nd; nd *= nd; nd *= nd;
+                    wgt *= nd;
+                    float dist = sqrtf((float)(i * i + j * j)) * step;
+                    e += fabsf(zp - zq) / (sigmaZ * dgrad[p] * dist + 1e-3f * zp + 1e-6f);
+                    float da = fabsf(a0 - albedo[q * 3]) + fabsf(a1 - albedo[q * 3 + 1]) + fabsf(a2 - albedo[q * 3 + 2]);
+                    e += da * da * 20.0f;
+                }
+                if (e > 30.0f) continue;
+                wgt *= __expf(-e);
+            }
+            s0 += in[q * 3] * wgt; s1 += in[q * 3 + 1] * wgt; s2 += in[q * 3 + 2] * wgt;
+            var += varIn[q] * wgt * wgt;
+            wsum += wgt;
+        }
+    }
+    if (wsum <= 0.0f) wsum = 1.0f;
+    out[p * 3] = s0 / wsum; out[p * 3 + 1] = s1 / wsum; out[p * 3 + 2] = s2 / wsum;
+    varOut[p] = var / (wsum * wsum);
+}
+
+__global__ void DnFinish(float* rgba, const float* col, const float* albedo, float strength, int n)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    for (int c = 0; c < 3; c++)
+        rgba[i * 4 + c] = rgba[i * 4 + c] * (1.0f - strength) + col[i * 3 + c] * albedo[i * 3 + c] * strength;
+}
+
+} // namespace
+
+// Filters rgba (w*h*4 floats) in place with the guide images. Returns
+// GRC_OK, or GRC_ERROR (e.g. not enough memory: the caller uses the CPU).
+GRC_EXPORT int __cdecl grcDenoise(float* rgba, const float* normal, const float* depth, const float* albedo,
+                                  int w, int h, float strength, char* err, int errLen)
+{
+    if (err && errLen > 0) err[0] = 0;
+    if (w <= 0 || h <= 0 || !rgba) return GRC_ERROR;
+    if (cudaSetDevice(0) != cudaSuccess) return GRC_ERROR;
+    const size_t n = (size_t)w * h;
+    size_t freeB = 0, totB = 0;
+    cudaMemGetInfo(&freeB, &totB);
+    if (n * 18 * sizeof(float) + (64u << 20) > freeB)
+    {
+        if (err && errLen > 0) _snprintf(err, errLen, "not enough GPU memory for denoising");
+        return GRC_ERROR;
+    }
+    std::vector<void*> allocs;
+    struct Cleanup { std::vector<void*>& a; ~Cleanup() { for (size_t i = 0; i < a.size(); i++) cudaFree(a[i]); } } cleanup = { allocs };
+    float *dRgba, *dNrm, *dDepth, *dAlb, *dA, *dB, *dVa, *dVb, *dGrad;
+    if (!DevAlloc(allocs, dRgba, n * 4) || !DevAlloc(allocs, dNrm, n * 3) || !DevAlloc(allocs, dDepth, n) ||
+        !DevAlloc(allocs, dAlb, n * 3) || !DevAlloc(allocs, dA, n * 3) || !DevAlloc(allocs, dB, n * 3) ||
+        !DevAlloc(allocs, dVa, n) || !DevAlloc(allocs, dVb, n) || !DevAlloc(allocs, dGrad, n))
+    {
+        if (err && errLen > 0) _snprintf(err, errLen, "GPU allocation failed");
+        return GRC_ERROR;
+    }
+    cudaMemcpy(dRgba, rgba, n * 4 * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(dNrm, normal, n * 3 * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(dDepth, depth, n * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(dAlb, albedo, n * 3 * sizeof(float), cudaMemcpyHostToDevice);
+
+    int lin = (int)((n + 255) / 256);
+    dim3 b2(16, 16), g2((w + 15) / 16, (h + 15) / 16);
+    DnPrep<<<lin, 256>>>(dRgba, dAlb, dA, (int)n);
+    DnGrad<<<g2, b2>>>(dDepth, dGrad, w, h);
+    DnVar<<<g2, b2>>>(dA, dVa, w, h);
+    float *in = dA, *out = dB, *vin = dVa, *vout = dVb;
+    for (int it = 0; it < 5; it++)
+    {
+        DnAtrous<<<g2, b2>>>(in, out, vin, vout, dNrm, dDepth, dAlb, dGrad, w, h, 1 << it);
+        float* t = in; in = out; out = t;
+        t = vin; vin = vout; vout = t;
+    }
+    DnFinish<<<lin, 256>>>(dRgba, in, dAlb, strength, (int)n);
+    cudaError_t e = cudaGetLastError();
+    if (e == cudaSuccess) e = cudaDeviceSynchronize();
+    if (e == cudaSuccess) e = cudaMemcpy(rgba, dRgba, n * 4 * sizeof(float), cudaMemcpyDeviceToHost);
+    if (e != cudaSuccess)
+    {
+        if (err && errLen > 0) _snprintf(err, errLen, "%s", cudaGetErrorString(e));
+        return GRC_ERROR;
+    }
+    return GRC_OK;
+}

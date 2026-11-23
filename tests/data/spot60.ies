@@ -1,0 +1,9 @@
+IESNA:LM-63-2002
+[TEST] GPU Render test downlight, 60 degree beam
+[MANUFAC] none
+TILT=NONE
+1 1000 1.0 7 1 1 2 0 0 0
+1.0 1.0 50
+0 10 20 30 40 60 90
+0
+1000 980 900 700 200 20 0

@@ -1,0 +1,170 @@
+<?xml version="1.0" encoding="Windows-1252"?>
+<VisualStudioProject
+	ProjectType="Visual C++"
+	Version="8.00"
+	Name="gpurender"
+	ProjectGUID="{6E2B1A47-3C9D-4F15-9A8E-2D7C5B10F3A1}"
+	RootNamespace="gpurender"
+	Keyword="Win32Proj"
+	>
+	<Platforms>
+		<Platform Name="x64"/>
+	</Platforms>
+	<ToolFiles>
+	</ToolFiles>
+	<Configurations>
+		<Configuration
+			Name="Release|x64"
+			OutputDirectory="build"
+			IntermediateDirectory="build\obj\Release"
+			ConfigurationType="2"
+			CharacterSet="2"
+			>
+			<Tool Name="VCPreBuildEventTool"/>
+			<Tool Name="VCCustomBuildTool"/>
+			<Tool Name="VCXMLDataGeneratorTool"/>
+			<Tool Name="VCWebServiceProxyGeneratorTool"/>
+			<Tool Name="VCMIDLTool" TargetEnvironment="3"/>
+			<Tool
+				Name="VCCLCompilerTool"
+				Optimization="2" InlineFunctionExpansion="2" EnableIntrinsicFunctions="true" FavorSizeOrSpeed="1"
+				OmitFramePointers="false"
+				AdditionalIncludeDirectories="..\maxsdk\include"
+				PreprocessorDefinitions="_SECURE_SCL=0;WIN32;_WINDOWS;WIN64;_CRT_SECURE_NO_DEPRECATE;_CRT_NONSTDC_NO_DEPRECATE;_SCL_SECURE_NO_DEPRECATE;ISOLATION_AWARE_ENABLED=1;NDEBUG"
+				ExceptionHandling="2"
+				BasicRuntimeChecks="0"
+				RuntimeLibrary="2"
+				BufferSecurityCheck="false"
+				EnableFunctionLevelLinking="true"
+				FloatingPointModel="2"
+				RuntimeTypeInfo="true"
+				UsePrecompiledHeader="0"
+				ProgramDataBaseFileName="$(IntDir)\vc80.pdb"
+				WarningLevel="3"
+				Detect64BitPortabilityProblems="false"
+				DebugInformationFormat="3"
+				AdditionalOptions="@..\maxsdk\ProjectSettings\AdditionalCompilerOptions64.txt"
+			/>
+			<Tool Name="VCManagedResourceCompilerTool"/>
+			<Tool Name="VCResourceCompilerTool" PreprocessorDefinitions="_M_AMD64" Culture="1033" AdditionalIncludeDirectories="..\maxsdk\include"/>
+			<Tool Name="VCPreLinkEventTool"/>
+			<Tool
+				Name="VCLinkerTool"
+				AdditionalDependencies="core.lib geom.lib maxutil.lib mesh.lib bmm.lib paramblk2.lib comctl32.lib"
+				OutputFile="build\gpurender.dlr"
+				LinkIncremental="1"
+				AdditionalLibraryDirectories="..\maxsdk\x64\lib"
+				GenerateManifest="true"
+				IgnoreDefaultLibraryNames="libcmt.lib;libcmtd.lib;msvcrtd.lib"
+				ModuleDefinitionFile="gpurender.def"
+				GenerateDebugInformation="true"
+				ProgramDatabaseFile="build\gpurender.pdb"
+				SubSystem="2"
+				OptimizeReferences="2"
+				EnableCOMDATFolding="2"
+				ImportLibrary="$(IntDir)\gpurender.lib"
+				TargetMachine="17"
+			/>
+			<Tool Name="VCALinkTool"/>
+			<Tool Name="VCManifestTool"/>
+			<Tool Name="VCXDCMakeTool"/>
+			<Tool Name="VCBscMakeTool"/>
+			<Tool Name="VCFxCopTool"/>
+			<Tool Name="VCAppVerifierTool"/>
+			<Tool Name="VCWebDeploymentTool"/>
+			<Tool Name="VCPostBuildEventTool"/>
+		</Configuration>
+		<Configuration
+			Name="Hybrid|x64"
+			OutputDirectory="build"
+			IntermediateDirectory="build\obj\Hybrid"
+			ConfigurationType="2"
+			CharacterSet="2"
+			>
+			<Tool Name="VCPreBuildEventTool"/>
+			<Tool Name="VCCustomBuildTool"/>
+			<Tool Name="VCXMLDataGeneratorTool"/>
+			<Tool Name="VCWebServiceProxyGeneratorTool"/>
+			<Tool Name="VCMIDLTool" TargetEnvironment="3"/>
+			<Tool
+				Name="VCCLCompilerTool"
+				Optimization="0"
+				OmitFramePointers="false"
+				AdditionalIncludeDirectories="..\maxsdk\include"
+				PreprocessorDefinitions="_SECURE_SCL=0;WIN32;_WINDOWS;WIN64;_CRT_SECURE_NO_DEPRECATE;_CRT_NONSTDC_NO_DEPRECATE;_SCL_SECURE_NO_DEPRECATE;ISOLATION_AWARE_ENABLED=1"
+				ExceptionHandling="2"
+				BasicRuntimeChecks="0"
+				RuntimeLibrary="2"
+				BufferSecurityCheck="false"
+				EnableFunctionLevelLinking="true"
+				FloatingPointModel="2"
+				RuntimeTypeInfo="true"
+				UsePrecompiledHeader="0"
+				ProgramDataBaseFileName="$(IntDir)\vc80.pdb"
+				WarningLevel="3"
+				Detect64BitPortabilityProblems="false"
+				DebugInformationFormat="3"
+				AdditionalOptions="@..\maxsdk\ProjectSettings\AdditionalCompilerOptions64.txt"
+			/>
+			<Tool Name="VCManagedResourceCompilerTool"/>
+			<Tool Name="VCResourceCompilerTool" PreprocessorDefinitions="_M_AMD64" Culture="1033" AdditionalIncludeDirectories="..\maxsdk\include"/>
+			<Tool Name="VCPreLinkEventTool"/>
+			<Tool
+				Name="VCLinkerTool"
+				AdditionalDependencies="core.lib geom.lib maxutil.lib mesh.lib bmm.lib paramblk2.lib comctl32.lib"
+				OutputFile="build\gpurender.dlr"
+				LinkIncremental="1"
+				AdditionalLibraryDirectories="..\maxsdk\x64\lib"
+				GenerateManifest="true"
+				IgnoreDefaultLibraryNames="libcmt.lib;libcmtd.lib;msvcrtd.lib"
+				ModuleDefinitionFile="gpurender.def"
+				GenerateDebugInformation="true"
+				ProgramDatabaseFile="build\gpurender.pdb"
+				SubSystem="2"
+				OptimizeReferences="2"
+				EnableCOMDATFolding="2"
+				ImportLibrary="$(IntDir)\gpurender.lib"
+				TargetMachine="17"
+			/>
+			<Tool Name="VCALinkTool"/>
+			<Tool Name="VCManifestTool"/>
+			<Tool Name="VCXDCMakeTool"/>
+			<Tool Name="VCBscMakeTool"/>
+			<Tool Name="VCFxCopTool"/>
+			<Tool Name="VCAppVerifierTool"/>
+			<Tool Name="VCWebDeploymentTool"/>
+			<Tool Name="VCPostBuildEventTool"/>
+		</Configuration>
+	</Configurations>
+	<References>
+	</References>
+	<Files>
+		<Filter Name="Source Files" Filter="cpp;c;def">
+			<File RelativePath=".\gpurender.cpp"></File>
+			<File RelativePath=".\export.cpp"></File>
+			<File RelativePath=".\rtbuild.cpp"></File>
+			<File RelativePath=".\cpurender.cpp"></File>
+			<File RelativePath=".\mapeval.cpp"></File>
+			<File RelativePath=".\pbrmtl.cpp"></File>
+			<File RelativePath=".\denoise.cpp"></File>
+			<File RelativePath=".\gpurender.def"></File>
+		</Filter>
+		<Filter Name="Header Files" Filter="h">
+			<File RelativePath=".\rtcore.h"></File>
+			<File RelativePath=".\rtbuild.h"></File>
+			<File RelativePath=".\export.h"></File>
+			<File RelativePath=".\cpurender.h"></File>
+			<File RelativePath=".\mapeval.h"></File>
+			<File RelativePath=".\pbrmtl.h"></File>
+			<File RelativePath=".\denoise.h"></File>
+			<File RelativePath=".\grc_api.h"></File>
+			<File RelativePath=".\resource.h"></File>
+		</Filter>
+		<Filter Name="Resource Files" Filter="rc">
+			<File RelativePath=".\gpurender.rc"></File>
+		</Filter>
+		<File RelativePath=".\build.bat"></File>
+	</Files>
+	<Globals>
+	</Globals>
+</VisualStudioProject>

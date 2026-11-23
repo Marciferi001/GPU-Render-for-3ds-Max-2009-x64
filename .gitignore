@@ -1,0 +1,30 @@
+# Build output and logs
+build/
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.dlr
+*.dll
+*.res
+*.manifest
+*.ncb
+*.idb
+*.suo
+*.user
+*.log
+build.log
+build_cuda.log
+
+# Local test settings and machine-specific test files
+tests/config.ms
+tests/probes/copy_brick.ms
+tests/probes/list_maps.ms
+tests/probes/list_textures.ms
+
+# Third-party textures (commercial library, not redistributable)
+tests/data/tex/
+
+# Test logs (contain local paths); the rendered images are kept
+tests/output/*.txt

@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="Windows-1252"?>
+<VisualStudioProject
+	ProjectType="Visual C++"
+	Version="8.00"
+	Name="gpurender_cuda"
+	ProjectGUID="{9B4F2C63-81E7-4D2A-B6C5-7A3E19D0C4B8}"
+	RootNamespace="gpurender_cuda"
+	Keyword="MakeFileProj"
+	>
+	<Platforms>
+		<Platform Name="x64"/>
+	</Platforms>
+	<ToolFiles>
+	</ToolFiles>
+	<Configurations>
+		<Configuration
+			Name="Release|x64"
+			OutputDirectory="build"
+			IntermediateDirectory="build\obj\cuda"
+			ConfigurationType="0"
+			>
+			<Tool
+				Name="VCNMakeTool"
+				BuildCommandLine="call build_cuda.bat"
+				ReBuildCommandLine="call build_cuda.bat"
+				CleanCommandLine="del /q build\gpurender_cuda.*"
+				Output="build\gpurender_cuda.dll"
+				IncludeSearchPath="."
+			/>
+		</Configuration>
+	</Configurations>
+	<References>
+	</References>
+	<Files>
+		<Filter Name="CUDA" Filter="cu">
+			<File RelativePath=".\cuda\gpukernel.cu"></File>
+		</Filter>
+		<File RelativePath=".\grc_api.h"></File>
+		<File RelativePath=".\rtcore.h"></File>
+		<File RelativePath=".\build_cuda.bat"></File>
+	</Files>
+	<Globals>
+	</Globals>
+</VisualStudioProject>
