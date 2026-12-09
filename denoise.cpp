@@ -4,6 +4,7 @@
 #include <math.h>
 #include <string.h>
 #include <vector>
+#include <algorithm>
 #include "denoise.h"
 
 #ifdef _WIN32
@@ -77,12 +78,59 @@ static int SpecularKind(const RtMaterial& m)
         if (m.roughness < 0.15f && m.transmission > 0.7f && m.metallic < 0.5f) return 2;
         if (m.roughness < 0.15f && m.metallic > 0.8f) return 1;
         break;
-    case RT_MODEL_VRAY:
-        if (m.refrGloss > 0.9f && rtLuminance(m.refrColor) > 0.7f) return 2;
-        if (m.reflGloss > 0.9f && rtLuminance(m.reflColor) > 0.7f && !m.fresnel) return 1;
-        break;
     }
     return 0;
+}
+
+// What one guide ray sees: the first surface that is not a mirror or
+// clear glass (its normal, distance and texture colour).
+static bool GuideSample(const RtScene& sc, RtVec3 o, RtVec3 d, RtVec3& N, float& travelled, RtVec3& alb,
+                        float time)
+{
+    travelled = 0.0f;
+    N = rtV(0, 0, 0); alb = rtV(1, 1, 1);
+    for (int bounce = 0; bounce < 4; bounce++)
+    {
+        RtHit h;
+        if (!rtTrace(sc, o, d, RT_INF, false, h, time)) return false;
+        const RtTri& tr = sc.tris[h.tri];
+        const RtMaterial& m = sc.materials[tr.material];
+        RtVec3 P = o + d * h.t;
+        travelled += h.t;
+        RtVec3 e1, e2, n0, n1, n2;
+        int obj;
+        rtHitGeometry(sc, h, e1, e2, n0, n1, n2, obj);
+        RtVec3 Ng = rtNormalize(rtCross(e1, e2));
+        if (rtDot(Ng, d) > 0.0f) Ng = -Ng;
+        float w = 1.0f - h.u - h.v;
+        RtVec3 n = rtNormalize(n0 * w + n1 * h.u + n2 * h.v);
+        if (rtDot(n, Ng) < 0.0f) n = -n;
+        RtSurface sf;
+        rtMakeSurface(sc, h, d, Ng, 0.0f, sf);
+        sf.P = P; sf.N = n; sf.V = -d;
+        n = rtBumpNormal(sc, m, sf, n);
+        if (rtSlotOn(m.normalMap)) n = rtNormalMapN(sc, m, sf, n);
+
+        int kind = bounce < 3 ? SpecularKind(m) : 0;
+        if (kind == 1)
+        {
+            d = d - n * (2.0f * rtDot(d, n));
+            o = P + Ng * sc.eps;
+            continue;
+        }
+        if (kind == 2)
+        {
+            o = P - Ng * sc.eps;     // straight on: good enough for a guide
+            continue;
+        }
+        N = n;
+        RtVec3 base = rtDiffuseColor(sc, m, sf);
+        if (m.model == RT_MODEL_PBR) base = base * (1.0f - rtClamp01(m.metallic));
+        // Very dark albedo: don't divide by it (noise would blow up).
+        alb = rtLuminance(base) > 0.03f ? base : rtV(1, 1, 1);
+        return true;
+    }
+    return false;
 }
 
 struct GuideTask : RowTask
@@ -92,58 +140,39 @@ struct GuideTask : RowTask
     void Row(int y)
     {
         const RtScene& sc = *s;
+        // With depth of field or motion blur, average several points on
+        // the lens / times in the shutter so the guide is as blurred as the
+        // image (else blurred edges stay sharp).
+        const int lensSamples = (sc.cam.lensRadius > 0.0f || sc.motionBlur) ? 8 : 1;
         for (int x = 0; x < g->w; x++)
         {
             size_t i = (size_t)y * g->w + x;
-            RtVec3 o, d;
-            rtCameraRay(sc.cam, x + 0.5f, y + 0.5f, o, d);
-            float travelled = 0.0f;
-            bool found = false;
-            RtVec3 N = rtV(0, 0, 0), alb = rtV(1, 1, 1);
-            for (int bounce = 0; bounce < 4; bounce++)
+            RtVec3 Nsum = rtV(0, 0, 0), albSum = rtV(0, 0, 0);
+            float depthSum = 0.0f;
+            int hits = 0;
+            unsigned int rng = rtHash((unsigned int)(y * 65537 + x) ^ 0x51ed270bu);
+            for (int k = 0; k < lensSamples; k++)
             {
-                RtHit h;
-                if (!rtTrace(sc, o, d, RT_INF, false, h)) break;
-                const RtTri& tr = sc.tris[h.tri];
-                const RtMaterial* mp = &sc.materials[tr.material];
-                if (mp->model == RT_MODEL_BLEND) mp = &sc.materials[mp->blendSub[0]];
-                const RtMaterial& m = *mp;
-                RtVec3 P = o + d * h.t;
-                travelled += h.t;
-                RtVec3 Ng = rtNormalize(rtCross(tr.e1, tr.e2));
-                if (rtDot(Ng, d) > 0.0f) Ng = -Ng;
-                const RtTriShade& sh = sc.shade[h.tri];
-                float w = 1.0f - h.u - h.v;
-                RtVec3 n = rtNormalize(sh.n0 * w + sh.n1 * h.u + sh.n2 * h.v);
-                if (rtDot(n, Ng) < 0.0f) n = -n;
-                RtSurface sf;
-                rtMakeSurface(sc, h, d, Ng, 0.0f, sf);
-                sf.P = P; sf.N = n; sf.V = -d;
-                n = rtBumpNormal(sc, m, sf, n);
-                if (rtSlotOn(m.normalMap)) n = rtNormalMapN(sc, m, sf, n);
-
-                int kind = bounce < 3 ? SpecularKind(m) : 0;
-                if (kind == 1)
+                float lu = 0.5f, lv = 0.5f, time = 0.5f;
+                if (lensSamples > 1) { lu = (k + rtRand(rng)) / lensSamples; lv = rtRand(rng); }
+                if (sc.motionBlur) time = (k + rtRand(rng)) / lensSamples;
+                RtVec3 o, d, N, alb;
+                float travelled;
+                rtCameraRay(sc.cam, x + 0.5f, y + 0.5f, o, d, lu, lv, time);
+                if (GuideSample(sc, o, d, N, travelled, alb, time))
                 {
-                    d = d - n * (2.0f * rtDot(d, n));
-                    o = P + Ng * sc.eps;
-                    continue;
+                    Nsum = Nsum + N; albSum = albSum + alb; depthSum += travelled; hits++;
                 }
-                if (kind == 2)
-                {
-                    o = P - Ng * sc.eps;     // straight on: good enough for a guide
-                    continue;
-                }
-                N = n;
-                RtVec3 base = rtDiffuseColor(sc, m, sf);
-                if (m.model == RT_MODEL_PBR) base = base * (1.0f - rtClamp01(m.metallic));
-                // Very dark albedo: don't divide by it (noise would blow up).
-                alb = rtLuminance(base) > 0.03f ? base : rtV(1, 1, 1);
-                found = true;
-                break;
+            }
+            RtVec3 N = rtV(0, 0, 0), alb = rtV(1, 1, 1);
+            if (hits > 0)
+            {
+                float l = rtLength(Nsum);
+                N = l > 1e-6f ? Nsum * (1.0f / l) : rtV(0, 0, 0);
+                alb = albSum * (1.0f / hits);
             }
             g->normal[i * 3 + 0] = N.x; g->normal[i * 3 + 1] = N.y; g->normal[i * 3 + 2] = N.z;
-            g->depth[i] = found ? travelled : -1.0f;
+            g->depth[i] = hits > 0 ? depthSum / hits : -1.0f;
             g->albedo[i * 3 + 0] = rtMaxf(alb.x, 0.02f);
             g->albedo[i * 3 + 1] = rtMaxf(alb.y, 0.02f);
             g->albedo[i * 3 + 2] = rtMaxf(alb.z, 0.02f);
@@ -341,4 +370,258 @@ void DenoiseImage(float* rgba, const DenoiseGuide& g, float strength)
             float f = in[i * 3 + c] * g.albedo[i * 3 + c];
             rgba[i * 4 + c] = rgba[i * 4 + c] * (1.0f - strength) + f * strength;
         }
+}
+
+//---------------------------------------------------------------------
+// Render element pass
+//---------------------------------------------------------------------
+static bool ElementHit(const RtScene& sc, RtVec3 o, RtVec3 d, float& t, int& tag, int& mtl, RtVec3& alb)
+{
+    float travelled = 0.0f;
+    for (int layer = 0; layer < 16; layer++)
+    {
+        RtHit h;
+        if (!rtTrace(sc, o, d, RT_INF, false, h)) return false;
+        const RtTri& tr = sc.tris[h.tri];
+        const RtMaterial& m = sc.materials[tr.material];
+        RtVec3 P = o + d * h.t;
+        RtVec3 e1, e2, n0, n1, n2;
+        int obj;
+        rtHitGeometry(sc, h, e1, e2, n0, n1, n2, obj);
+        RtVec3 Ng = rtNormalize(rtCross(e1, e2));
+        if (rtDot(Ng, d) > 0.0f) Ng = -Ng;
+        float w = 1.0f - h.u - h.v;
+        RtVec3 n = rtNormalize(n0 * w + n1 * h.u + n2 * h.v);
+        if (rtDot(n, Ng) < 0.0f) n = -n;
+        RtSurface sf;
+        rtMakeSurface(sc, h, d, Ng, 0.0f, sf);
+        sf.P = P; sf.N = n; sf.V = -d;
+        if (rtOpacity(sc, m, sf) < 0.5f)
+        {
+            travelled += h.t;
+            o = P - Ng * sc.eps;
+            continue;
+        }
+        t = travelled + h.t;
+        tag = h.inst >= 0 ? sc.instances[h.inst].tag : sc.shade[h.tri].tag;
+        mtl = tr.material;
+        RtVec3 base = rtDiffuseColor(sc, m, sf);
+        if (m.model == RT_MODEL_PBR)
+            base = base * ((1.0f - rtClamp01(m.metallic)) * (1.0f - rtClamp01(m.transmission)));
+        alb = base;
+        return true;
+    }
+    return false;
+}
+
+struct ElementTask : RowTask
+{
+    const RtScene* s;
+    ElementPass* e;
+    int aa;
+    void Row(int y)
+    {
+        const RtScene& sc = *s;
+        RtVec3 view = -sc.cam.row2;          // Max cameras look down their -Z axis
+        for (int x = 0; x < e->w; x++)
+        {
+            size_t i = (size_t)y * e->w + x;
+            RtVec3 o, d, alb;
+            float t;
+            int tag, mtl;
+            rtCameraRay(sc.cam, x + 0.5f, y + 0.5f, o, d);
+            if (ElementHit(sc, o, d, t, tag, mtl, alb))
+            {
+                e->z[i] = t * rtDot(d, view);
+                e->tag[i] = tag;
+                e->mtl[i] = mtl;
+            }
+            RtVec3 sum = rtV(0.0f, 0.0f, 0.0f);
+            int hits = 0;
+            for (int j = 0; j < aa; j++)
+                for (int k = 0; k < aa; k++)
+                {
+                    rtCameraRay(sc.cam, x + (k + 0.5f) / aa, y + (j + 0.5f) / aa, o, d);
+                    if (ElementHit(sc, o, d, t, tag, mtl, alb)) { sum = sum + alb; hits++; }
+                }
+            float inv = 1.0f / (aa * aa);
+            e->albedo[i * 3 + 0] = sum.x * inv; e->albedo[i * 3 + 1] = sum.y * inv; e->albedo[i * 3 + 2] = sum.z * inv;
+            e->cover[i] = hits * inv;
+        }
+    }
+};
+
+void ComputeElementPass(const RtScene& s, int width, int height, int aa, ElementPass& e)
+{
+    e.w = width; e.h = height;
+    size_t n = (size_t)width * height;
+    e.z.assign(n, -1.0f);
+    e.tag.assign(n, -1);
+    e.mtl.assign(n, -1);
+    e.albedo.assign(n * 3, 0.0f);
+    e.cover.assign(n, 0.0f);
+    ElementTask t;
+    t.s = &s; t.e = &e; t.aa = aa < 1 ? 1 : (aa > 4 ? 4 : aa);
+    ParallelRows(t, height);
+}
+
+//---------------------------------------------------------------------
+// Temporal filter (animation)
+//---------------------------------------------------------------------
+// The camera at mid-shutter (as the guide's centre rays see it).
+static void CamMid(const RtCamera& c, RtVec3& r0, RtVec3& r1, RtVec3& r2, RtVec3& tr)
+{
+    r0 = c.row0; r1 = c.row1; r2 = c.row2; tr = c.trans;
+    if (c.moving)
+    {
+        r0 = rtNormalize(r0 + (c.row0b - r0) * 0.5f);
+        r1 = rtNormalize(r1 + (c.row1b - r1) * 0.5f);
+        r2 = rtNormalize(r2 + (c.row2b - r2) * 0.5f);
+        tr = tr + (c.transb - tr) * 0.5f;
+    }
+}
+
+// Box sum of radius r over a w x h image of 3 floats per pixel (rows,
+// then columns; running sums in double so large frames stay exact).
+static void BoxSum3(std::vector<float>& v, int w, int h, int r)
+{
+    std::vector<float> t(v.size());
+    for (int y = 0; y < h; y++)
+        for (int k = 0; k < 3; k++)
+        {
+            double s = 0.0;
+            for (int x = 0; x <= r && x < w; x++) s += v[((size_t)y * w + x) * 3 + k];
+            for (int x = 0; x < w; x++)
+            {
+                t[((size_t)y * w + x) * 3 + k] = (float)s;
+                if (x + r + 1 < w) s += v[((size_t)y * w + x + r + 1) * 3 + k];
+                if (x - r >= 0) s -= v[((size_t)y * w + x - r) * 3 + k];
+            }
+        }
+    for (int x = 0; x < w; x++)
+        for (int k = 0; k < 3; k++)
+        {
+            double s = 0.0;
+            for (int y = 0; y <= r && y < h; y++) s += t[((size_t)y * w + x) * 3 + k];
+            for (int y = 0; y < h; y++)
+            {
+                v[((size_t)y * w + x) * 3 + k] = (float)s;
+                if (y + r + 1 < h) s += t[((size_t)(y + r + 1) * w + x) * 3 + k];
+                if (y - r >= 0) s -= t[((size_t)(y - r) * w + x) * 3 + k];
+            }
+        }
+}
+
+int TemporalFilter(float* rgba, const DenoiseGuide& g, const RtCamera& cam, TemporalHistory& hist)
+{
+    const int w = g.w, h = g.h;
+    const size_t n = (size_t)w * h;
+    const float kHistory = 0.6f;       // weight of the previous frames (more lags, gains little)
+    int reused = 0, outside = 0, badDepth = 0, badNormal = 0;
+    if (hist.w == w && hist.h == h && hist.cam.ortho == cam.ortho)
+    {
+        RtVec3 p0, p1, p2, pt;
+        CamMid(hist.cam, p0, p1, p2, pt);
+        std::vector<float> out(rgba, rgba + n * 4);
+        // Pass 1 finds each pixel's previous-frame pixel (-1: none); pass 2
+        // blends, with the history scaled by how much the light changed
+        // around the pixel (15 x 15 neighbourhood: time of day, a dimming
+        // lamp): otherwise the previous frame's light drags the image behind.
+        std::vector<int> prev(n, -1);
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++)
+            {
+                size_t i = (size_t)y * w + x;
+                float d = g.depth[i];
+                if (d <= 0.0f) continue;
+                RtVec3 o, dir;
+                rtCameraRay(cam, x + 0.5f, y + 0.5f, o, dir);
+                RtVec3 P = o + dir * d;
+                // Into the previous camera.
+                RtVec3 q = P - pt;
+                RtVec3 c = rtV(rtDot(q, p0), rtDot(q, p1), rtDot(q, p2));
+                float sx, sy;
+                if (hist.cam.ortho) { sx = hist.cam.cx + hist.cam.xscale * c.x; sy = hist.cam.cy + hist.cam.yscale * c.y; }
+                else
+                {
+                    if (c.z >= -1e-6f) { outside++; continue; }
+                    sx = hist.cam.cx + hist.cam.xscale * c.x / c.z;
+                    sy = hist.cam.cy + hist.cam.yscale * c.y / c.z;
+                }
+                int px = (int)floorf(sx), py = (int)floorf(sy);
+                if (px < 0 || py < 0 || px >= w || py >= h) { outside++; continue; }
+                size_t j = (size_t)py * w + px;
+                // Same surface? Depth along the previous ray, and the normal.
+                float pd = hist.depth[j];
+                float expect = hist.cam.ortho ? -c.z : rtLength(q);
+                if (pd <= 0.0f || fabsf(pd - expect) > 0.02f * expect + 1e-4f) { badDepth++; continue; }
+                RtVec3 nc = rtV(g.normal[i * 3], g.normal[i * 3 + 1], g.normal[i * 3 + 2]);
+                RtVec3 np = rtV(hist.normal[j * 3], hist.normal[j * 3 + 1], hist.normal[j * 3 + 2]);
+                if (rtDot(nc, np) < 0.9f) { badNormal++; continue; }
+                prev[i] = (int)j;
+            }
+        // Current and previous light summed over each pixel's neighbourhood
+        // (matched pixels only), per channel.
+        const int R = 7;
+        std::vector<float> sumN(n * 3, 0.0f), sumH(n * 3, 0.0f);
+        for (size_t i = 0; i < n; i++)
+            if (prev[i] >= 0)
+                for (int k = 0; k < 3; k++) { sumN[i * 3 + k] = rgba[i * 4 + k]; sumH[i * 3 + k] = hist.rgba[(size_t)prev[i] * 4 + k]; }
+        BoxSum3(sumN, w, h, R);
+        BoxSum3(sumH, w, h, R);
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++)
+            {
+                size_t i = (size_t)y * w + x;
+                if (prev[i] < 0) continue;
+                size_t j = (size_t)prev[i];
+                // Local light change per channel; over 2x (or from black):
+                // this pixel starts afresh.
+                float scale[3];
+                bool fresh = false;
+                for (int k = 0; k < 3; k++)
+                {
+                    double sn = sumN[i * 3 + k], sh = sumH[i * 3 + k];
+                    if (sh <= 1e-9 && sn <= 1e-9) { scale[k] = 1.0f; continue; }
+                    if (sh <= 1e-9) { fresh = true; break; }
+                    scale[k] = (float)(sn / sh);
+                    if (scale[k] > 2.0f || scale[k] < 0.5f) { fresh = true; break; }
+                }
+                if (fresh) continue;
+                // Clamp the history to the colours around the pixel now.
+                float lo[3] = { 1e30f, 1e30f, 1e30f }, hi[3] = { -1e30f, -1e30f, -1e30f };
+                for (int dy = -1; dy <= 1; dy++)
+                    for (int dx = -1; dx <= 1; dx++)
+                    {
+                        int xx = x + dx, yy = y + dy;
+                        if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+                        const float* v = rgba + ((size_t)yy * w + xx) * 4;
+                        for (int k = 0; k < 3; k++) { lo[k] = rtMinf(lo[k], v[k]); hi[k] = rtMaxf(hi[k], v[k]); }
+                    }
+                const float* hv = &hist.rgba[j * 4];
+                const float* cv = rgba + i * 4;
+                float hc[3];
+                for (int k = 0; k < 3; k++)
+                {
+                    float m = (hi[k] - lo[k]) + 0.05f * rtMaxf(hi[k], 0.0f);   // clamp range, widened
+                    hc[k] = rtMinf(rtMaxf(hv[k] * scale[k], lo[k] - m), hi[k] + m);
+                }
+                // Trust the history less the more it differs from the pixel
+                // now (none past 30%): a shadow or edge that moved leaves no
+                // ghost, which the neighbourhood clamp alone lets through.
+                float lh = hc[0] + hc[1] + hc[2], lc = cv[0] + cv[1] + cv[2];
+                float dif = fabsf(lh - lc) / rtMaxf(rtMaxf(lh, lc), 1e-6f);
+                float wgt = kHistory * rtMaxf(0.0f, 1.0f - dif / 0.3f);
+                for (int k = 0; k < 3; k++)
+                    out[i * 4 + k] = cv[k] * (1.0f - wgt) + hc[k] * wgt;
+                reused++;
+            }
+        std::copy(out.begin(), out.end(), rgba);
+    }
+    hist.outside = outside; hist.badDepth = badDepth; hist.badNormal = badNormal;
+    hist.w = w; hist.h = h; hist.cam = cam;
+    hist.rgba.assign(rgba, rgba + n * 4);
+    hist.depth = g.depth;
+    hist.normal = g.normal;
+    return reused;
 }

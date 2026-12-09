@@ -33,4 +33,33 @@ void DenoiseComputeGuide(const RtScene& s, int width, int height, DenoiseGuide& 
 // strength 0..1 blends between the noisy and the filtered image.
 void DenoiseImage(float* rgba, const DenoiseGuide& g, float strength);
 
+// Animation: blends the denoised frame with the previous one, seen
+// through the previous camera. A pixel reuses its history only where the
+// previous frame saw the same surface (depth and normal agree), and the
+// history is clamped to the colours around the pixel now, so moving
+// objects don't smear. Returns the number of pixels that reused history.
+struct TemporalHistory
+{
+    int w, h;
+    RtCamera cam;
+    std::vector<float> rgba, depth, normal;
+    int outside, badDepth, badNormal;   // last frame: pixels not reused, by reason (for the log)
+    TemporalHistory() : w(0), h(0), outside(0), badDepth(0), badNormal(0) {}
+};
+int TemporalFilter(float* rgba, const DenoiseGuide& g, const RtCamera& cam, TemporalHistory& hist);
+
+// Render elements that don't come from the path tracer: one camera ray
+// per pixel (centre) for depth and IDs, aa x aa for the surface colour.
+// Cut-out surfaces (opacity below 50%) are looked through.
+struct ElementPass
+{
+    int w, h;
+    std::vector<float> z;        // camera-space depth of the centre sample (-1 = background)
+    std::vector<int>   tag;      // RtTriShade::tag / RtInstance::tag of it (-1 = background)
+    std::vector<int>   mtl;      // material index of it (-1 = background)
+    std::vector<float> albedo;   // 3 per pixel: surface colour (maps, no lighting), times coverage
+    std::vector<float> cover;    // fraction of the aa x aa samples that hit something
+};
+void ComputeElementPass(const RtScene& s, int width, int height, int aa, ElementPass& e);
+
 #endif

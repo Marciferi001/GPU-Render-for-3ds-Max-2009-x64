@@ -1,6 +1,6 @@
-# GPU Render for 3ds Max 2009 x64
+# GPU Render 2.0 for 3ds Max 2009 x64
 
-A CUDA-accelerated renderer for Autodesk 3ds Max 2009 (64-bit). It renders the whole image on NVIDIA GPUs (built and tested on 2 × Quadro 6000) with ray tracing and path-traced global illumination, and reads Max Standard materials, its own GPU PBR Material, and V-Ray 1.50 materials, lights and maps. If no usable GPU is found, the same code runs on the CPU.
+A CUDA-accelerated renderer for Autodesk 3ds Max 2009 (64-bit). It renders the whole image on NVIDIA GPUs (built and tested on 2 × Quadro 6000) with ray tracing and path-traced global illumination, for Max's Standard materials, lights and maps and its own GPU PBR Material. If no usable GPU is found, the same code runs on the CPU. Version 2.0 focuses on ray tracing and path tracing only: V-Ray support (version 1.0) has been removed.
 
 ![The test scene at 2560 × 1440 with global illumination (path tracing), rendered on 2 × Quadro 6000.](img/gi_1440p.jpg)
 
@@ -21,13 +21,13 @@ For every pixel, rays are shot from the camera into the scene:
 With **Global illumination off**, this is a classic ray tracer: direct light, shadows, reflections and refraction, like Max's Scanline with Raytrace maps, but with soft shadows and blurry reflections where materials ask for them.
 
 
-![Global illumination off: direct light, soft shadows from a V-Ray plane light, mirror, glossy and glass materials — pure ray tracing.](img/gi_off_glossy.jpg)
+![Global illumination off: direct light with soft shadows, mirror, glossy and glass materials — pure ray tracing.](img/gi_off_glossy.jpg)
 
 ### Path tracing (Global illumination on)
 With **Global illumination** on, each sample also follows light as it **bounces** between surfaces: from a point, a random direction is chosen, the ray finds the next surface, that surface is lit, and so on, for Diffuse bounces bounces. This is what produces:
 
 - light bouncing off walls and floors (colour bleeding, soft indirect light),
-- lighting from the sky, Skylight, HDR environments and V-Ray domes,
+- lighting from the sky, Skylight and HDR environments,
 - glowing objects lighting their surroundings,
 - rough glass and rough metal reflecting their surroundings correctly.
 
@@ -38,8 +38,6 @@ Because the directions are random, each sample is an estimate. Averaging many sa
 - **Firefly clamp:** rare extremely bright samples are limited.
 - **The denoiser:** filters what grain remains after rendering.
 
-
-![Global illumination on: the glowing sphere lights the floor and walls through bounce light — path tracing.](img/vray_materials.jpg)
 
 ### Which setting controls what
 | Effect | Settings |
@@ -53,6 +51,178 @@ Because the directions are random, each sample is an estimate. Averaging many sa
 ---
 
 # 1. Changelog
+
+### Version 2.0 update — Fixes from testing (8–9 Dec)
+- **Render elements under the mr Photographic Exposure Control** stay in the scene's physical units (physical scale / pi brighter than the exposed main image, 477 times at the default 1500), as mental ray's own elements do: measured within 1% of mental ray (tests\probes\mrexpo_elements2.ms). Only the main image is exposed.
+- **Caustics in animations:** the photons are now sent with the same random pattern every frame, so caustics of objects that don't move stay still instead of shimmering (with a new pattern per frame, a still scene changed by 0.7 levels on average from frame to frame, up to 70 levels in the caustics).
+- **mr Sky colour:** the sky now follows mental ray across Haze (0 to 15) and sun heights (35 to 75 degrees, measured; outside that range the nearest is used). Measured on a grey box lit by the mr Sky alone (final gather), the sky had been up to 15% too blue at haze 5 to 7, up to 12% too red with a low sun and haze, and 8% too blue at haze 0 with the sun 35 degrees up; a correction measured per channel, haze and sun height removes this (the box then within about 3% of mental ray everywhere). The mr Sun's own colour was not measured.
+- **mr Photographic: Saturation and Vignetting** now work (they were ignored), matched to mental ray: saturation mixes each colour with its luminance before the gamma, vignetting darkens towards the image edges by the angle from the view axis (tests\probes\mrexpo_settings.ms). The Unitless physical-scale mode and the white point already matched.
+- **Wavefront mode** (experimental) measured on 2 x Quadro 6000: the same images as the normal mode, but about 1.5 times slower (GI on: 3.2 s against 2.1 s for a 1280 x 720 frame; it was 7 times slower until its work segments were made to fill the GPU, 9 Dec). Leave it off.
+- **Hair and Fur** renders in its geometry mode (Hair and Fur render effect: Hairs = geometry): GPU Render now sends Max's render notifications (pre-render, pre-evaluation each frame, post-render) as Max's renderers do, and Hair and Fur builds the hairs into the object's mesh then (120,000 triangles for a 3,000-hair sphere). Buffer mode is drawn by the render effect itself and does not reach GPU Render. Hair also shows in ActiveShade and follows changes. MAXScript pre- and post-render callbacks now run with GPU Render too. Hairs thinner than a pixel look grainy at antialiasing 2; antialiasing 4 gives smooth, fading strands like Scanline's. Note for 3ds Max 2009 x64 on Windows 7: Hair and Fur needs write access to Max's hair folder (C:\Program Files\Autodesk\3ds Max 2009\hair), otherwise it reports "Error creating file" and no renderer shows hair - run Max as administrator or give your account write access to that folder.
+- **Animation:** the BVH step for objects reused from the previous frame is about a third faster (measured outside Max: 6.5 million triangles in 400 objects, 1.35 s to 0.90 s a frame), and building a BVH from scratch about a fifth faster (2.55 s to 2.04 s): the output is sized up front instead of growing as objects are added.
+
+### Version 2.0 update — Caustics
+- **Caustics:** light from the scene's lights focused or reflected by glass and mirrors - the bright spot under a glass ball, the light pattern from a curved mirror - with `GPURender.setOption "caustics" 1` (saved with the scene; off by default). Before tracing, GPU Render sends photons from each light towards the glass and mirror objects (Raytrace reflection or refraction, smooth GPU PBR metal or glass), follows them through reflection, refraction and absorption, and keeps where they land on a diffuse surface; shading adds their light there (seen from the camera, directly or through glass and mirrors). With caustics on, glass no longer lets the shadow rays of the scene's lights through: their light arrives focused, as photons, instead of straight. Lights with shadows off send no photons (their light already passes the glass), and sky, glowing objects and volume light still shine through glass as before. `causticPhotons` (default 1,000,000 per frame; more = smoother) and `causticRadius` (0 = 2% of the size of the glass and mirror objects; larger = smoother but softer) tune it. The photons are traced on the CPU (all cores) - a million take a fraction of a second - and work with the GPU and CPU renderers. The log's "Caustics:" line says how many got through. Light from glowing objects and the sky already makes caustics through GI (noisier).
+- The plugin and the CUDA DLL must be rebuilt together (interface version 30).
+
+### Version 2.0 update — Displacement and render-time meshes
+- **Objects are exported with the mesh they render with** (Max's GetRenderMesh, as Scanline uses), not the viewport mesh. So these now render as in Scanline: **displacement mapping** - a Standard material's Displacement map on an object with a Disp Approx modifier (or an Editable Mesh / Poly with Displacement Approximation on); **render-only subdivision** - TurboSmooth or MeshSmooth with Render Iters; and **renderable splines** - shapes with Enable In Renderer on, at their render thickness. Note that a scene with render iterations or displacement may now have many more triangles than its viewport shows.
+- **Render state:** like Max's own renderers, GPU Render now calls RenderBegin on the whole scene before a render and RenderEnd after it, so objects and modifiers switch to their render settings (TurboSmooth / MeshSmooth render iterations, particle render counts, and possibly Hair and Fur's geometry mode). ActiveShade does not (it would make every object re-evaluate on each update): it shows the viewport settings.
+- Objects with a Displacement map are re-read on every export (not taken from ActiveShade's or an animation's scene cache), since the map can change without the object changing. With displacement that depends on the view, ActiveShade keeps the subdivision of the view it last exported until the object is re-read.
+
+### Version 2.0 update — Wavefront mode (experimental)
+- **Wavefront path tracing on the GPU, as an option:** `GPURender.setOption "wavefront" 1` (MAXScript; not saved with the scene, off by default). Instead of one big kernel that follows each sample through all its bounces, the GPU runs small kernels per stage - make camera rays, find the nearest hits, shade them (lighting, and the rays the path goes on as) - with queues of rays in GPU memory between them. The tracing then no longer shares a thread with the shading code, which on Fermi cards uses every register and spills to memory. The shading is the same code as the one-kernel mode, so the image is the same on average (with GI off, exactly the same); only the noise pattern differs. Uses about 150 MB more GPU memory per card. The log's Trace line says "(wavefront)".
+- The plugin and the CUDA DLL must be rebuilt together (interface version 29).
+
+### Version 2.0 update — Animation workflow
+- **Animations reuse unchanged objects between frames:** from the second frame of an animation render, each object whose shape hasn't changed (Max's own validity tells which) keeps its triangles and BVH from the previous frame, as in ActiveShade; moving objects, lights, materials and the camera are still read every frame, and objects whose shape is animated are re-read. Every object is exported as an instance for this (tracing is a few percent slower, exporting much faster in heavy scenes). The cache is freed when the render ends. A single-frame render is unchanged.
+- **Per-frame time report:** every render adds a line to %TEMP%\gpurender_frames.txt (frame, export, trace and total seconds, objects reused); an animation starts a new file and ends it with a summary (frames, total and average time, the slowest frame). The render log's "Scene cache" line says how many objects were reused.
+
+### Version 2.0 update — Compact scene data
+- **Less GPU memory per triangle:** shading normals are packed into 32 bits each (within 0.05 degrees), so a triangle's shading data takes 20 bytes instead of 44, and the BVH the GPU traverses stores each node's two boxes as 8-bit steps (40 bytes a node instead of 64), always rounded outward so nothing is missed (on average a box grows by 0.3% of its node's size). The builder and ActiveShade's cache still work with full-precision boxes; the compact copy is made when the BVH is built. Measured with 13 million triangles: scene memory on the GPU 1581 MB before, 1193 MB after (25% less), and the images match the previous version (mean difference 0.2 levels of 255; 0.001% of pixels differ by more than 10, from slightly different GI noise). Motion blur, shape-changing objects and ActiveShade (moving, a new modifier, changing the time) checked with the compact BVH.
+
+### Version 2.0 update — Many lights
+- **Scenes with many lights render faster:** with more than 16 lights GPU Render no longer sends a shadow ray to every light from every shaded point. It estimates how bright each light is there (unshadowed, from the light's centre), skips lights that cannot reach the point at all (outside a spotlight's cone or a light's range, behind the surface), and shadow-tests 8 of the rest, chosen in proportion to their brightness (10% of the choice spread over all of them, so no light is ever left out). Each chosen light counts for its share, so the image is the same on average and only slightly noisier; antialiasing and paths smooth it out. The number is the MAXScript option `manyLightPicks` (default 8; 0 = test every light, as before), saved with the scene. The log says when it is used. Measured with 48 shadowed lights (omni, spot, photometric rectangle and a translucent floor lit from both sides): the average brightness matches testing every light within 0.02%, tracing is 1.7 times faster (8.9 s to 5.1 s at 1280 x 960, 4 x 4 antialiasing), and the extra noise is about 2 levels (of 255) per pixel at 4 x 4 antialiasing. ActiveShade's quick pass uses it too.
+- **ActiveShade animation, checked:** a bitmap sequence (IFL) shows the right frame at each time, and a script controller that uses another object as a node variable follows that object at once. A script controller that names another object directly (`$Box01.pos`) is not known to Max as depending on it, so moving that object without changing the time leaves it where it was - in Max's own viewports and node transform too; use a node variable instead.
+
+### Version 2.0 update — ActiveShade
+- **GPU Render works as Max's ActiveShade renderer** (interactive preview in a viewport or the ActiveShade window). Assign it in Render Setup > Common > Assign Renderer > ActiveShade. While ActiveShade is open GPU Render follows the scene: moving or editing objects, modifiers, materials and lights, adding or deleting objects, changing the time or moving the viewport's view re-renders it - first a quick pass (one sample per pixel, denoised), then, once nothing changes, a pass with the ActiveShade renderer's own settings. Changes in the Environment dialog (background, exposure control, fog) and in render settings are not followed: press ActiveShade's render button after those. **Scene cache:** ActiveShade keeps each object's triangles and BVH between updates and exports again only what changed: moving objects or changing materials, lights or the view reuses every object; a modifier or other shape change re-reads that object only; changing the time re-reads only objects whose shape is animated (Max's own validity tells which); adding or deleting objects re-reads all of them (their BVHs are still reused when unchanged). The full pass reuses the quick pass's export and starts half a second after the quick pass is shown. Max waits while a pass runs (keys and clicks made meanwhile are carried out afterwards; ActiveShade shows no progress line and an update cannot be cancelled). Measured with 400 teapots (1.6 million triangles): moving an object or changing a material shows a quick pass after 2.6 s (it was 9-10 s without the cache) and the full pass under a second later; small scenes update in well under a second. The first update with a large HDR environment bakes it once (about 30 s for 4096 x 2048). Mirrored objects and objects whose 3D maps are evaluated per vertex are re-read every time. %TEMP%\gpurender_activeshade.txt logs what caused each update and how long each pass took.
+
+- **Mirrored objects** (a negative scale): their faces are now taken in reverse order, as Max does, so they face outwards (checked against Scanline).
+
+### Version 2.0 update — Tiles on the GPU
+- **The Tiles map runs on the GPU** instead of being baked into an image: GPU Render reads the layout from Max's own map (each row, each tile's exact edges and its colour, including Holes, Random Shift and a light Fade Variance) and checks it against Max at 4096 points. The mortar stays sharp at any distance and the map takes almost no memory. Tiles whose colours vary strongly (Fade or Color Variance making tiles differ by more than 12%: Scanline shades those differently from the map's own values), and Tiles with maps inside, are still baked (the log says why). All the Preset Types and row and column edits run on the GPU (checked through the Material Editor against Scanline). Edge Roughness is not reproduced: edges stay straight (in Max 2009 it only roughens the edges slightly - at Rough 2 it changes about 2% of a close-up's pixels).
+
+### Version 2.0 update — mr Sun and mr Sky
+- **mr Sun, mr Sky and the mr Physical Sky environment** (mental ray's physical sun and sky, as in a Daylight system set to mr Sun / mr Sky) now render as in mental ray, instead of being skipped. GPU Render has its own version of mental ray's model, measured against mental ray renders of Max 2009: the sky's brightness and colour in every direction follow the sun's height and the **Haze**, the sun's brightness and colour follow its height and the haze, and **Multiplier**, **Red/Blue Tint** and **Saturation** work as in mental ray. With mr Physical Sky as the environment the camera sees the sky, and below the horizon the **Ground Color**, lit by the sun and sky. Use **Global illumination** for the sky's light (mental ray: Final Gather).
+- Not done: the sun disc drawn in the background (its light is there), the Horizon Height and Blur settings, the Perez / CIE sky models of the mr Sky, and the faint night sky (dark instead).
+- **Daylight with GI fixed:** the firefly clamp (which limits rare very bright samples) was a fixed value, so bright physical daylight - mr Sky, mr Sun - was cut along with the fireflies, and the sky's light came out at 30-65% of mental ray's. The clamp now follows the scene's light level (the log gives it). mr Sky lighting is now within about 1-7% of mental ray with Final Gather, at different times of day and hazes, with the sun on or off.
+- **mr Photographic Exposure Control** now works (Max passes it to other renderers unchanged - mental ray applies it itself). GPU Render applies mental ray's curve, measured from mental ray renders: Exposure Value or Shutter / Aperture / Film speed, Highlights (Burn), Midtones, Shadows, Gamma and the Whitepoint. mr Sun, mr Sky and photometric lights count in physical units and other light (standard lights, self-illumination, backgrounds) through the **Physical scale**, as in mental ray (measured: mr Sun / mr Sky and standard lights within 1%, photometric lights within 2%). Not supported: Saturation (other than 1) and Vignetting (the log says so).
+
+### Version 2.0 update — Daylight: Max's IES Sky
+- **IES Sky now lights the scene as Max's does** (it was a uniform sky of colour x multiplier, far too dark): its brightness follows the sun's height and the sky cover with the IESNA daylight formulas Max uses, and its shape is the CIE clear sky (sky cover below 0.35), Max's partly cloudy sky (0.35 to 0.75) or its overcast sky (above 0.75) - Max switches between the three rather than blending - all measured against Scanline with Light Tracer in a Daylight system (walls facing each direction within 2% of Max's). The sky follows the IES Sun's position even when the sun is switched off; once the sun is below the horizon the sky gives no light, as in Max (no twilight glow). It lights the scene (turn global illumination on); the camera still sees the background. With an environment map, the map lights the scene instead, as before.
+- Interface version 27 (sky-only environment).
+
+### Version 2.0 update — Particles, material converter, Stop
+- **Particle Flow renders:** particles were missing before; now each particle is an instance of its shape, so thousands of particles sharing a shape take the memory of one (Shape Instance, standard shapes). Other particle systems that report their particles' shapes work the same way. Particle motion blur is not supported yet.
+- **Material converter** (scripts\GPURender_ConvertMaterials.ms): turns Standard materials into GPU PBR Materials on the selected objects or the whole scene, inside Multi/Sub-Object materials too, keeping shared materials shared; Undo restores them. Plain bump maps are not carried over (the PBR material takes normal maps) and are listed.
+- **Stop:** pressing Cancel after every pixel has had at least one pass still denoises, tone maps and writes the render elements of the image so far; before that, the image is left as it is.
+- Max's Scatter compound object is still exported as one merged mesh (Max does not expose its copies); the GPU Render Scatter script places real instances instead.
+
+### Version 2.0 update — Atmosphere: Max's Fog
+- **Fog (Environment > Atmosphere > Fog)** renders on the GPU: Standard fog (linear or exponential, over the camera's Environment Ranges, Fog Background on or off) and Layered fog (top, bottom, density, falloff top / bottom / none). Several Fog effects stack in the Environment's order (up to 4).
+- Matches Scanline: the formulas were measured from Scanline renders. Standard fog matches them to 0.0001; layered fog matches except within a few pixels of the horizon, where GPU Render's antialiasing averages the fast change in fog (up to 0.2 there, under 0.01 elsewhere).
+- Fog applies to camera rays and to reflections and refractions (a lake reflects hazy hills), not to light bouncing between surfaces. As in Scanline, Fog Background off leaves the background itself clear but still fogs the sky seen in reflections.
+- **Fog's Environment Color Map and Opacity Map:** baked like the environment (screen-mapped maps per pixel, others by direction); the colour map gives the fog's colour; the opacity map scales standard fog's amount and layered fog's density, as Scanline does (both measured to match).
+- **Layered fog Horizon Noise:** the fog thins towards the horizon within about the noise angle, as measured in Scanline (its amount fades as (elevation / angle)^2), with a wavering edge; as in Scanline, Phase does not change it. The noise pattern itself is GPU Render's own, not Max's.
+- **Volume Fog:** fills the scene, or the inside of up to 2 sphere, box or cylinder gizmos (Soften Gizmo Edges); density, step size, max steps, exponential, uniformity, noise type, size, levels, phase, thresholds, invert and wind. Steps and density match Scanline; the noise has the same character as Max's but not the same pattern. With gizmos, only the stretch of each ray inside them is stepped, as in Scanline. Phase, as in Scanline, does not change the noise itself: it moves the fog with the wind, by Wind Strength x Phase units, away from the side the Wind Direction names (wind from the left moves the fog right).
+- **Atmosphere Shadows:** a light with Atmosphere Shadows on (Shadow Parameters rollout; on by default for lights made in MAXScript) is dimmed by Volume Fog and Fire Effect between the surface and the light, scaled by its Atmosphere Opacity, as in Scanline; for a directional light the fog counts as far as it steps, so thick enough fog blocks the sun. Atmosphere Colour Amount has no effect on Volume Fog in Scanline, and none here.
+- **MAXScript:** `GPURender.setFogMap <fog index> <1 colour | 2 opacity> <map>` assigns Fog's maps, which MAXScript itself cannot.
+- **Volume Light:** glowing beams for spot, directional and omni lights, as measured in Scanline: glow builds up with Density along the beam (Density / 500 per unit of light), linear or exponential, times the fog colour and the light's colour, capped at Max Light; Min Light glows everywhere; Atten Start / End scale the light's far attenuation for the glow; noise as Volume Fog's. Lights with Shadow Map shadows cast shadows into the beam; ray-traced shadows do not, as in Max. Attenuation Color is not supported yet.
+- **Fire Effect:** fire in sphere, box and cylinder gizmos, tendril or fireball, with Stretch, Regularity, Flame Size, Flame Detail, Density, Phase, Drift, Explosion and Smoke and the three colours. Its brightness, colours and how far it fills the gizmo were fitted to Scanline; the flame pattern is GPU Render's own (Max's fire noise is not public).
+- **Noise and Smoke maps closer to Scanline:** the Noise map's contrast is now Max's (it was about 1.6 times stronger; turbulence was brighter), and Phase changes the pattern at Max's rate (measured). Smoke was about 2.7 times too bright; its brightness, contrast and phase rate now match Scanline's (measured at exponents 1, 1.5 and 3). Noise, Smoke, Cellular and Dent used as bump maps are as strong as in Scanline close up (at a distance GPU Render's antialiasing smooths very fine bumps, where Scanline keeps them grainy). The Dent map was too fine and too dark; its dent size and the spread of its values now match Scanline's (fitted at 1, 2 and 6 iterations and strengths 5 to 60).
+- **Standard materials closer to Scanline:** Self-Illumination as an amount now replaces that share of the lighting with the diffuse colour (its map included), as in Max, instead of adding a glow on top; ray-traced reflections are tinted by the specular colour, as Max does.
+- The plugin and the CUDA DLL must be rebuilt together (interface version 26).
+
+### Version 2.0 update — Smarter adaptive sampling, time limit, faster BVH build
+- **Adaptive sampling per 8 x 8 tile:** a pixel that looks clean waits for its tile; the tile stops only when all its pixels are clean, so a pixel whose first samples happened to miss a rare bright light keeps sampling.
+- **Time limit** (GPU Render panel, seconds, 0 = none): the render stops after the pass in which the time runs out; every pixel has had at least one pass. The log says when it stopped early.
+- **BVH built on all CPU cores:** after the top three levels, the rest of the tree is built in parallel. A scene of 2,000 copied trees builds in 3.0 s instead of 4.5 s on the test machine, into the same tree.
+- Map baking (environment, 2D maps) stays on one thread: Max evaluates maps one at a time internally, and more threads made it twice as slow. The log now shows the environment bake time.
+- Fixed: a bitmap with transparency inside a GPU map (for example a PNG in a Mix) brightened its transparent areas; a map's transparent areas now show the slot's base colour in every slot, as in Max, also for maps that are baked (alpha is ignored when a bitmap's Alpha Source is None), including the translucent colour slot and the GPU PBR Material's Base Color and Emission maps.
+- Bitmap map settings now render as in Max: Alpha Source RGB Intensity, Premultiplied Alpha off, RGB Channel Output "Alpha as RGB", Mono Channel Output "Alpha" (opacity and specular level), and the bitmap's own Output rollout (RGB level, offset, invert and so on).
+- Standard material opacity and specular level maps read the map's intensity (R+G+B)/3, as Max does (before: luminance, which made coloured opacity maps up to 40% too opaque).
+- **MAXScript access to the GPU Render panel:** `GPURender.setOption "gi" 1`, `GPURender.getOption "fStop"`, `GPURender.optionNames()`. Works on the current renderer when it is GPU Render; on/off options take 1 / 0; values are kept within the panel's limits, and an open panel updates.
+- The plugin and the CUDA DLL must be rebuilt together (interface version 21).
+
+### Version 2.0 update — Photometric units, daylight, temporal denoising
+- **Photometric lights in real units:** a light's candelas (with its dimmer, filter and Kelvin colour) fall off with the square of the distance in metres, as in Max. A 100 cd light 1 m above a white floor matches Scanline within 0.2%. IES web files scale to the same candelas.
+- **Area lights fall off with distance across their shape:** each point of a rectangle, disc or line lights what is near it. A 1 m panel 0.5 m above a floor gives the physically exact brightness (Scanline's approximation is about 14% darker there).
+- **Daylight system:** the IES Sun is used as Max gives it (matches Scanline); the IES Sky becomes a uniform sky of its colour × multiplier (used with GI). mr Sun and mr Sky are skipped, with a log message.
+- **Temporal denoising for animation:** from the second frame of an animation render, each pixel is blended with what the previous frame saw at the same surface (about 90% of pixels during a camera pan). When the camera moves each frame gets its own noise pattern, which the blending averages out; with a still camera the pattern stays fixed so still areas don't flicker. When the scene's light changes between frames (animated time of day, a dimming light), the previous frame is brightened or darkened to match first, area by area, so the image doesn't lag behind - also when only one lamp changes; where the light jumps by more than 2× (sunrise, a light switched on) those pixels start afresh. A pixel that differs from its previous-frame value by more than about 30% (a shadow or edge that moved across it) uses the previous frame less, down to not at all, so moving shadows leave no ghost. The log reports the share of pixels blended.
+- The plugin and the CUDA DLL must be rebuilt together (interface version 18).
+
+### Version 2.0 update — Anisotropy and more procedural maps
+- **Anisotropy** (GPU PBR Material: **Anisotropy** and **rotation**): stretched highlights for brushed metal, along the UVs' U direction, turned by the rotation.
+- **More maps on the GPU, matching Max exactly:** Output, RGB Tint, Color Correction (Standard lightness), Composite (all blend modes, masks, opacity) and Waves. They can now contain 3D maps (for example Output around Noise), which previously fell back to the slow per-vertex path.
+- **Same look as Max, not identical:** Speckle and Stucco (Max's own noise function is not public).
+- **Ambient occlusion map:** mental ray's **Ambient/Reflective Occlusion (3dsmax)** map is traced by GPU Render (dark/bright colours, spread, max distance; up to 8 rays per point) for dirt in corners and contact areas.
+- Maps with alpha below 1 (Composite, Output amount) now lie over the material's base colour, as in Max.
+- The plugin and the CUDA DLL must be rebuilt together (interface version 17).
+
+![Left: the new maps on GPU Render (top: Output, Output, RGB Tint, Color Correction; middle: Color Correction mono, Composite, Waves, Waves 2D; bottom: Speckle, Stucco, Output around Noise, ambient occlusion map). Right: Scanline (no AO map). Below: GPU PBR metal with anisotropy 0, 0.9 and 0.9 turned 90°.](img/v2_maps_aniso.jpg)
+
+### Version 2.0 update — Translucency maps, glossy glow, area lights, exposure controls, bokeh
+- **Translucency maps:** the GPU PBR Material has a **Translucency Map** (next to the tint), and the Standard material's **Translucent Shader** now uses its translucent colour map.
+- **Glowing objects in glossy reflections:** with GI on, rough GPU PBR surfaces sample glowing objects directly, as diffuse surfaces already did. A shiny floor under neon is about 25–60% less noisy at the same samples (most on rougher floors).
+- **Area lights:** photometric lights with the **Uniform Diffuse** distribution are brightest straight ahead and fall off with the angle; rectangles and discs light one side only.
+- **Max's exposure controls** (Rendering > Environment > Exposure Control) are applied to the image: Logarithmic, Automatic, Linear and others. Automatic and Linear measure the finished render.
+- **Bokeh and per-camera f-stop:** new **Aperture blades** setting for polygon-shaped out-of-focus highlights; a camera's **Depth of Field (mental ray)** multi-pass effect sets that camera's f-stop.
+- Fixed: instanced glowing objects were dimmed when bounce light found them.
+- The plugin and the CUDA DLL must be rebuilt together (interface version 16).
+
+![Top: translucency maps lit from behind (GPU PBR left, Translucent Shader right) and a glowing bar on rough metal. Middle: the same with Automatic exposure control, and a photometric rectangle light. Bottom: six-bladed bokeh through a camera's mental ray depth of field effect.](img/v2_s_items.jpg)
+
+### Version 2.0 update — Changing shapes, ambient occlusion and clay
+- **Motion blur for changing shapes:** objects whose mesh changes during the shutter (Skin, Morpher, animated Bend or other modifiers, animated object parameters) are now blurred too. The log marks them "changes shape (motion blur)".
+- **Ambient occlusion element:** add mental ray's **Ambient Occlusion** render element (Render Elements > Add > mr A&D Raw: Ambient Occlusion) to get a white-to-black pass of how open each point is. The ray length is set by **AO element distance** (0 = 5% of the scene's size).
+- **Clay render** (GPU Render panel): every material is replaced by matt grey for checking lighting and modelling. Cut-out (opacity) maps are kept.
+- The plugin and the CUDA DLL must be rebuilt together (interface version 15).
+
+![Left: a bending tube and a growing sphere with motion blur. Middle: the ambient occlusion element. Right: the same scene with Clay render.](img/v2_ao_clay.jpg)
+
+### Version 2.0 update — Faster BVH and compressed textures
+- **Spatial splits in the BVH:** large or long thin triangles (walls, terrain, big ground planes) can be split between BVH nodes, so their boxes stay tight. Rays test far fewer triangles in such scenes: about 3.7x faster with large tilted walls, about 14% faster on a forest of copied trees, unchanged on simple objects. Building the BVH takes about 1.5x longer (the log shows the time). Only opaque, non-glowing triangles are split, with at most 30% extra triangle references; the log shows how many were made.
+- BVH nodes are stored depth first, so a node's children are near it in memory.
+- **Compressed textures** (GPU Render panel: **Compress textures**): bitmaps are stored block-compressed on the GPU (BC1, or BC3 with transparency): 8x / 4x less memory, at about 40 dB image quality. Normal and bump maps are kept uncompressed. Without the option, textures are compressed automatically when they would otherwise be shrunk to fit GPU memory.
+- The plugin and the CUDA DLL must be rebuilt together (interface version 14).
+
+### Version 2.0 update — Motion blur
+- **Motion blur** (GPU Render panel: **Motion blur, shutter (frames)**): moving objects and a moving camera are blurred over a shutter centred on the frame. Each sample sees the scene at a random moment while the shutter is open.
+- Objects are found automatically by comparing their position at shutter open, middle and close; rotation is interpolated properly, so fast spins (up to a full turn per shutter) blur as arcs.
+- Untick **Object Properties → Motion Blur → Enabled** to keep an object sharp; it is then treated as standing still.
+- Moving objects use the instancing system: no extra memory for their geometry.
+- The plugin and the CUDA DLL must be rebuilt together (interface version 13).
+
+![Left: a ball sliding right, a box spinning fast, a still ball and a moving ball with motion blur turned off. Right: the same through a camera sliding sideways.](img/v2_motion_blur.jpg)
+
+### Version 2.0 update — Render elements
+- GPU Render now fills in Max's own **render elements** (Render Setup → Render Elements): Diffuse (lit, or plain colour with its Lighting box off), Specular, Reflection, Refraction, Self-Illumination, Background, Lighting, Z Depth, Alpha, Object ID and Material ID.
+- Diffuse, Specular, Reflection, Refraction, Self-Illumination and Background add up to the rendered image. With the denoiser on they are denoised too, and then add up to within a fraction of a percent.
+- Elements GPU Render cannot make (Shadow, Matte, Atmosphere, Blend, Ink, Paint, Velocity) are greyed out, listed in the log and in Check scene, and left empty.
+- No cost when no elements are used. With path-traced elements, each pixel needs 84 more bytes of GPU memory.
+- The plugin and the CUDA DLL must be rebuilt together (interface version 12).
+
+![Render elements from GPU Render: image, Diffuse, Specular, Reflection, Refraction, Self-Illumination, Background, Lighting, Diffuse without lighting, Z Depth, Alpha, Object ID, Material ID and the unsupported Shadow element (empty).](img/v2_elements.jpg)
+
+### Version 2.0 update — Translucency
+- **Translucency** in the GPU PBR Material: light from behind a thin surface (leaves, grass, paper, curtains, lampshades) shows through on the side you look at, coloured by the base colour (or its map) and a tint. The amount is taken from the ordinary diffuse light, so a surface never gets brighter overall.
+- Standard materials with Max's **Translucent Shader** now render its translucent colour. With GI off they match Scanline.
+- Works with Max lights, the sky, glowing objects and bounce light.
+- The plugin and the CUDA DLL must be rebuilt together (interface version 11).
+
+![Lit from behind by a low sun: GPU PBR at translucency 0, 0.5 and 0.8 (yellow tint), a Standard Blinn material, and a Standard material with the Translucent Shader.](img/v2_translucency.jpg)
+
+### Version 2.0 update — Instancing
+- **Instancing:** objects that share a mesh and material (Max instances, and copies made with the scatter tool) are stored once on the GPU and placed by a transform each. 2000 trees: scene memory 0 MB instead of 80 MB, export 0.05 s instead of 3.6 s; the images are the same. Tracing is a little slower than with plain copies (4.9 s vs 3.1 s in that test) because each instance is entered separately.
+- **Scatter tool** (`scripts/GPURender_Scatter.ms`): places instances of one object over a surface (or its selected faces), with height and slope limits, random rotation and scale, and alignment to the surface. Each scatter goes on its own layer and can be removed with one button.
+- Mirrored instances and meshes with per-vertex 3D-map colours are exported as ordinary triangles.
+- The plugin and the CUDA DLL must be rebuilt together (interface version 10).
+
+![200 instances of a glowing sphere scattered over the floor with the scatter tool.](img/v2_scatter.jpg)
+
+### Version 2.0 — Ray tracing and path tracing only
+- **V-Ray support removed.** GPU Render now works only with Max's own materials, lights, cameras and maps and its GPU PBR Material. In old scenes, V-Ray materials render grey and V-Ray lights, maps, shadows and objects are skipped; each one is listed in the log and in **Check scene**. Version 1.0, which reads V-Ray, stays available as a release.
+- **Absorption** in the GPU PBR Material: transmissive materials (water, tinted glass) take an absorption colour and distance; light fades with how far it travels inside, so shallow water is clear and deep water murky. Shadows through such objects fade with depth too.
+- **Depth of field:** from a Max camera's Depth of Field multi-pass effect, or the new **Depth of field, f-stop** setting (focus at the camera's target).
+- **Stochastic opacity:** with GI on, partly transparent surfaces are passed or hit at random with the right odds, so stacks of leaf and grass cards no longer turn dark.
+- **Draft / Preview / Final** buttons set the quality settings in one click.
+- **Check scene** button: object and triangle counts, the GPU memory the scene needs, and every unsupported item, without rendering.
+- **IES profiles** now come from photometric lights with a **Web** distribution.
+- Exposure is the **Exposure (stops)** setting only (the physical camera is gone).
+- The plugin and the CUDA DLL must be rebuilt together (interface version 9).
+
+![GPU Render 2.0 on 2 × Quadro 6000: GPU PBR chrome, plastic, glass with blue absorption, frosted glass, a Standard brick material with a normal map, and a glowing sphere.](img/v2_base_scene.jpg)
 
 ### Step 12 — Open-source release
 - Published under the MIT licence, with contributor guidelines (`CONTRIBUTING.md`) and third-party notices (`NOTICE.md`).
@@ -69,7 +239,7 @@ Because the directions are random, each sample is an estimate. Averaging many sa
 
 ![Top: 16 paths per pixel without denoising. Bottom: the same render denoised (0.6 s). Bottom-row spheres also show the Step 10 maps.](img/denoise_before_after.jpg)
 
-### Step 10 — Exposure, lights and more maps
+### Step 10 — Exposure, lights and more maps (V-Ray parts removed in 2.0)
 
 - **Exposure control:** V-Ray Physical Camera support (f-number, shutter speed, ISO, white balance, vignetting), calibrated so the V-Ray sun and sky look right at V-Ray's defaults (f/8, 1/200 s, ISO 100). New **Exposure (stops)** setting for any camera.
 - **Glowing objects as lights:** with GI on, self-illuminated and emissive surfaces (Standard self-illumination, PBR emission, VRayLightMtl) are sampled directly as light sources, which greatly reduces noise in the light they cast.
@@ -78,11 +248,7 @@ Because the directions are random, each sample is an estimate. Averaging many sa
 - **More procedural maps on the GPU:** Wood, Dent, Marble, Smoke and Cellular.
 - The Render Setup info line now updates after renders started from MAXScript.
 
-![V-Ray Physical Camera at V-Ray's defaults (f/8, 1/200 s, ISO 100) with VRaySun and VRaySky at full strength. Spheres: VRayBlendMtl, Wood, Dent, Marble, Smoke, Cellular.](img/physcam_day.jpg)
-
-![Night: physical camera at f/4, 1/30 s, ISO 1600; a VRayIES downlight with a 60° IES profile, and a glowing VRayLightMtl sphere lighting its surroundings.](img/night_ies_glow.jpg)
-
-![Top: GPU Render (before the denoiser). Bottom: Max Scanline. Wood and Dent match exactly; Marble is near-identical. Scanline cannot render the VRayBlendMtl (left).](img/maps2_vs_scanline.jpg)
+![Top: GPU Render (before the denoiser). Bottom: Max Scanline. At step 10, Wood and Dent still used the Max SDK sample code and matched exactly; since step 12 they use GPU Render's own code and look very similar. Scanline cannot render the VRayBlendMtl (left).](img/maps2_vs_scanline.jpg)
 
 ### Step 9b — Procedural maps on the GPU
 
@@ -106,7 +272,7 @@ Because the directions are random, each sample is an estimate. Averaging many sa
 
 ![3840 × 2160 rendered in bucket mode with textures limited to 256 pixels.](img/buckets_4k.jpg)
 
-### Step 8 — V-Ray support
+### Step 8 — V-Ray support (removed in 2.0)
 
 - **VRayMtl:** diffuse, reflection (colour, glossiness, Fresnel, IOR), refraction (colour, glossiness, IOR, fog colour), "Affect shadows", opacity and bump, with their maps and amounts. V-Ray glossiness is converted with V-Ray's own curve.
 - **Other materials:** VRayLightMtl, VRayMtlWrapper, VRayOverrideMtl, VRay2SidedMtl.
@@ -114,14 +280,6 @@ Because the directions are random, each sample is an estimate. Averaging many sa
 - **Lights:** VRayLight (plane, sphere, dome; colour or temperature; intensity units), VRaySun, VRayIES, and VRayShadow area shadows on standard lights.
 - **Environment:** VRaySky, VRayHDRI, and VRayMap in Standard reflection/refraction slots.
 - Glossy reflections and refractions get several paths per sample even with GI off.
-
-![VRayMtl chrome, plastic (in a VRayMtlWrapper), fogged glass, frosted glass, brick with a normal map, and a VRayLightMtl, lit by a VRayLight plane light.](img/vray_materials.jpg)
-
-![VRaySun with VRaySky.](img/vray_sun.jpg)
-
-![VRayHDRI environment.](img/vray_hdri.jpg)
-
-![V-Ray dome light lighting the scene with GI on.](img/vray_dome.jpg)
 
 ### Step 7 — GPU PBR Material
 
@@ -202,15 +360,24 @@ All settings are on **Render Setup > Renderer > GPU Render** and are saved with 
 | Antialiasing (samples per side) | Grid of samples per pixel (2 = 2 × 2). Also multiplies with Paths. | 2 for previews, 3–4 for finals |
 | Max reflection/refraction depth | How many mirror/glass bounces are followed. | 6; 8–10 for lots of glass |
 | Area light samples | Shadow samples per area light per shading point. | 4; more for very soft shadows |
+| Many-light picks (MAXScript `manyLightPicks`) | With more than twice this many lights, only this many are shadow-tested per shading point, chosen by brightness. 0 = all. | 8 |
 | Global illumination | Path-traced bounce light, sky and environment lighting. | On for realistic lighting |
 | Diffuse bounces | How many times light bounces between surfaces. | 2–3 |
 | Paths per AA sample | Paths traced per antialiasing sample (more = less noise). Also used for glossy reflections with GI off. | 4 previews, 8–16 finals |
 | Sky light multiplier | Brightness of the sky/environment lighting. | 1.0 |
-| Noise threshold | Adaptive sampling: a pixel stops when it is this clean. 0 = always take all samples. | 0.02; 0.01 for finals |
+| Noise threshold | Adaptive sampling: an 8 x 8 tile stops when all its pixels are this clean. 0 = always take all samples. | 0.02; 0.01 for finals |
+| Time limit | Seconds of tracing (GPU); then every pixel stops after the current pass. 0 = no limit. | 0; e.g. 60 for previews |
 | Max texture size | Largest texture side in pixels; 0 = full size. Larger textures are shrunk to save GPU memory. | 0 (or 2048 for huge scenes) |
 | Always render in buckets | Renders in row bands even when the image fits in memory. | Off (it switches on automatically when needed) |
-| Exposure (stops) | Brightens (+) or darkens (−) the image, on top of a physical camera. | 0 |
+| Exposure (stops) | Brightens (+) or darkens (−) the image; +1 = twice as bright. | 0 |
 | Denoise, strength | Removes grain after rendering; strength 0–1. | On, 1.0 |
+| Motion blur, shutter (frames) | Blurs moving objects, changing shapes and a moving camera over this many frames. | Off; 0.5 |
+| Clay render | Replaces every material with matt grey (cut-outs kept). | Off |
+| AO element distance | Ray length for the Ambient Occlusion element; 0 = 5% of the scene's size. | 0 |
+| Aperture blades | Shape of out-of-focus highlights: 0 = round, 3–16 = polygon with that many sides. | 0; 6 for a classic lens |
+| Depth of field, f-stop | Blurs what is nearer or farther than the camera's target; a lower f-stop gives more blur. A camera's own Depth of Field multi-pass effect takes priority. | Off; f/2.8 |
+| Draft / Preview / Final | Set antialiasing, paths, bounces, light samples and noise threshold at once (Final: AA 4, 8 paths, 3 bounces, 0.01). | — |
+| Check scene | Reports counts, GPU memory and unsupported items without rendering. | — |
 
 **Samples per pixel** = Antialiasing² × Paths per AA sample. For example, AA 2 and Paths 4 give 16; AA 4 and Paths 8 give 128.
 
@@ -225,6 +392,20 @@ The info area at the bottom of the rollup shows the last render: object, triangl
 1. Set GPU Render as the Production renderer (see Installation).
 2. Press **Render** (Shift+Q or F9). The image appears progressively: a quick full-frame preview, then refinement.
 3. Press **Cancel** in the progress dialog to stop early (no denoising is applied to a cancelled render).
+
+### ActiveShade (interactive preview)
+
+1. Render Setup > Common > Assign Renderer: click the **...** button next to **ActiveShade** and choose GPU Render. Its settings are separate from the Production renderer's (lower them for a faster preview).
+2. Open ActiveShade (Rendering > ActiveShade Floater, or right-click a viewport label > Views > ActiveShade).
+3. Edit the scene: each change shows first as a quick, denoised pass, then at the full settings once you stop. After changing the Environment or exposure control, press ActiveShade's render button.
+
+### Daylight system
+
+Create Max's **Daylight** system with **IES Sun** and **IES Sky**. The sun works as in Scanline. The sky lights the scene as Max's does with **Global illumination** on: its brightness follows the sun's height and the sky cover, and it is brighter towards the sun (clear) or overhead (overcast). The camera still sees the background, not the sky. A Daylight system with **mr Sun** and **mr Sky** (and mr Physical Sky as the environment) renders as in mental ray; turn **Global illumination** on for the sky's light. Use an exposure control (Logarithmic with **Exterior daylight**) as you would with Scanline.
+
+### Max's exposure controls
+
+Choose one in **Rendering > Environment > Exposure Control** (Logarithmic, Automatic, Linear, Pseudo Color, mr Photographic). GPU Render applies it to the finished image, after **Exposure (stops)**. mr Photographic is GPU Render's own version of mental ray's, Saturation and Vignetting included; with mr Sun and mr Sky it is the natural choice, as in mental ray (EV 15 for a sunny day). Automatic and Linear look at the finished render to set the exposure; **Process Background** decides whether the background is mapped too. The log names the control. Render elements are not exposure-controlled.
 
 ### Getting a clean image
 
@@ -242,7 +423,7 @@ The info area at the bottom of the rollup shows the last render: object, triangl
 
 ### Soft shadows and area lights
 
-- **Photometric lights:** pick a shape (line, rectangle, disc, sphere) in the light's Shape/Area Shadows rollout; its size controls shadow softness.
+- **Photometric lights:** pick a shape (line, rectangle, disc, sphere) in the light's Shape/Area Shadows rollout; its size controls shadow softness. With the **Uniform Diffuse** distribution the light is brightest straight ahead and fades with the angle, so a rectangle or disc lights only the side it faces (like a ceiling panel). Photometric lights use real units: candelas falling off with the square of the distance in metres, and each point of a shape lights what is near it. Real-unit scenes usually need an exposure control (see Max's exposure controls) to look right.
 - **Standard lights:** set the shadow type to **Area Shadows** and set its length and width.
 - **Area light samples** controls how smooth the soft shadows are.
 
@@ -251,7 +432,6 @@ The info area at the bottom of the rollup shows the last render: object, triangl
 1. **Rendering > Environment**, click the Environment Map button and choose **Bitmap**, then pick your .hdr file.
 2. Drag the map into the Material Editor (as Instance). In **Coordinates** choose **Environ** and mapping **Spherical Environment**. (Max sets new environment maps to *Screen*, which only shows the image behind the scene.)
 3. Turn on **Global illumination**. The HDR now lights the scene; adjust **Sky light multiplier** for its strength.
-4. A VRayHDRI map in the environment slot also works.
 
 ![An HDR sky (789-hdri-skies-com.hdr) lighting the scene.](img/hdr_sky.jpg)
 
@@ -265,40 +445,81 @@ Create a **Skylight**; with GI on its colour and multiplier light the scene from
 3. **Normal map:** load a tangent-space normal map; tick **Flip green** for DirectX-style maps (e.g. Total Textures).
 4. **Transmission** 1 + **IOR** 1.5 makes glass; roughness makes it frosted.
 5. **Emission** colour/strength makes it glow (with GI on it lights the scene).
+6. **Absorption** (with Transmission): the colour light fades to after the given distance. Leave it white for clear glass.
+7. **Anisotropy** (0–1) stretches highlights for brushed metal; they stretch along the object's U direction (UV channel of its maps, else channel 1). **rotation** turns the direction (90 = along V). Works with any roughness above 0; 0.6–0.9 suits brushed steel and aluminium.
 
-### Normal maps in Standard and V-Ray materials
-Put Max's **Normal Bump** (or **VRayNormalMap**) in the bump slot and the normal map inside it. Use Normal Bump's **Flip Green** for DirectX-style maps. The bump amount scales the effect.
+### Normal maps in Standard materials
+Put Max's **Normal Bump** in the bump slot and the normal map inside it. Use Normal Bump's **Flip Green** for DirectX-style maps. The bump amount scales the effect.
 
 ![No normal map, Flip Green off, Flip Green on (correct for Total Textures maps), lit from above.](img/normal_maps.jpg)
 
-### V-Ray scenes
+### Water and tinted glass (absorption)
 
-- Switch the renderer to GPU Render; V-Ray materials, lights, sun, sky, HDRI and physical camera are read automatically.
-- **VRayLight:** plane, sphere and dome lights are supported; brightness and falloff follow V-Ray's. A dome without a map is visible in the background and reflections unless set to invisible.
-- **VRaySun + VRaySky:** render through a **VRayPhysicalCamera** (exposure on) for correct brightness, or lower the sun's intensity multiplier (about 0.02) with a normal camera.
-- **VRayBlendMtl:** up to 4 coats are used; additive mode is rendered as normal blending.
-- Check `gpurender_log.txt` for anything skipped.
+1. Give the water a **GPU PBR Material**: Base Color white, Metallic 0, Roughness 0–0.05, **Transmission 1**, **IOR 1.33**.
+2. Set **Absorption** to the water's colour (e.g. green-brown 110, 150, 95) and the distance at which it reaches that colour (e.g. 1 m). Shorter distance = murkier.
+3. Model a riverbed under the surface: shallow parts stay clear, deep parts fade to the absorption colour, and shadows under water get darker with depth.
+4. Ripples: a **Noise** map in a normal map or bump, stretched along the flow. Water with nothing below it reads as endlessly deep (dark).
 
-### Physical camera and exposure
+![Water: GPU PBR Material with Transmission 1, IOR 1.33 and absorption (green-brown after 1 m) over a sloping riverbed. Left: shallow water near the camera is clear, deeper water fades. Right: the same through a camera with the Depth of Field effect, focused on the middle pole. The leaf cards on the left are 16 stacked 30%-opaque planes (stochastic opacity).](img/v2_absorb_dof.jpg)
 
-1. Create a **VRayPhysicalCamera** and render through it (camera viewport or `render camera:`).
-2. With its **exposure** on, its f-number, shutter speed and ISO set the brightness, as in V-Ray. Its white balance and vignetting are applied too.
-3. Use **Exposure (stops)** in the GPU Render panel to brighten (+1 = twice as bright) or darken any camera.
+### Depth of field
+
+- **Quick:** tick **Depth of field, f-stop** in the GPU Render panel and render through a target camera. The target is in focus; lower f-stops blur more (the lens is that of a 36 mm film camera at the camera's field of view).
+- **Per camera:** turn on the camera's **Multi-Pass Effect** and choose **Depth of Field (mental ray)**: its **f-Stop** is that camera's f-stop, focused at the camera's target. Or choose **Depth of Field**: its Sample Radius is the lens radius, and its focal depth (or target) sets the focus. Either takes priority over the panel setting.
+- **Bokeh shape:** **Aperture blades** in the panel gives out-of-focus highlights the shape of a lens diaphragm (6 = hexagon, point up); 0 keeps them round.
+- Small bright highlights far out of focus need many samples (more antialiasing). The denoiser can break them into speckles; lower **Denoise** strength (or turn it off) for close-ups of bokeh.
+- Depth of field needs more samples per pixel; the denoiser takes the blur into account.
+
+### Leaves, grass and other cut-out cards
+
+Use an opacity map (or opacity below 100) on simple planes. With **Global illumination** on, each card is either passed or hit at random with the right probability, so even dense clumps render correctly; GI off falls back to 8 layers of transparency.
+
+### Translucent leaves, paper and curtains
+
+Thin surfaces glow when the sun is behind them. To get this:
+
+- **GPU PBR Material:** set **Translucency** (0 to 1) and, if wanted, its **tint**. 0.3–0.5 suits leaves and grass; 0.6–0.8 suits paper and thin fabric. The light coming through takes the base colour or base map, so a leaf texture shows its veins when backlit. A yellow-green tint gives the warm look of sunlit foliage.
+- **Standard material:** choose the **Translucent Shader** and set its **Translucent Clr**, or a map in its slot. The colour is used as it is, as in Max.
+- **GPU PBR Material:** a map in the **Translucency Map** button (next to the tint) replaces the tint, so the light coming through can vary across the surface (leaf veins, printed paper). 3D maps are not supported in this slot.
+
+Translucency is for thin, single-sided surfaces. For thick objects (wax, skin, marble) it only lights the back face, so it is not a substitute for subsurface scattering.
+
+### Instances and the scatter tool
+
+Max instances (Clone → Instance) of the same object with the same material are sent to the GPU once, however many there are, so forests and crowds of props use almost no extra memory. The log line **Instancing: N instances of M shared meshes** and Check scene show how many were found. Copies (Clone → Copy) are not shared, so use instances for anything repeated.
+
+To place many instances quickly, run `scripts/GPURender_Scatter.ms` (MAXScript → Run Script):
+
+1. **Pick object to scatter** (for example a tree) and **Pick surface** (the ground). Tick **Only selected faces of the surface** to scatter on a face selection only.
+2. Set **Copies** and **Seed**. **Only above height** keeps them out of a river; **Only below height** and **Max slope** keep them off peaks and cliffs.
+3. Set random rotation, scale range, and **Align to surface** (0 = upright, 100 = follow the slope).
+4. Click **Scatter instances**. They are placed on a layer called `Scatter_<object>`; **Delete this object's scatter** removes them.
+
+Put the pivot of the source object at its base, so instances sit on the surface rather than sinking into it.
+
+### Presets and Check scene
+
+- **Draft** (fast look), **Preview** and **Final** set the quality settings in one click.
+- **Check scene** prepares the scene like a render (active view, render size) but stops before tracing, then lists object and triangle counts, the GPU memory needed against the smallest GPU, and every unsupported item (for example V-Ray materials or lights).
 
 ### IES lights
 
-1. Create a **VRayIES** light and load an **.ies** file in its settings.
-2. Its **power** (lumens) sets the brightness; the profile sets the beam shape.
-3. IES lights are physically scaled: indoors or at night you will usually need a physical camera or a positive **Exposure** to see them well.
+1. Create a photometric **Target Light** or **Free Light** and set its distribution to **Photometric Web**.
+2. Load an **.ies** file. The file sets the beam shape; the light's intensity sets the brightness of its brightest direction.
+3. Use **Exposure (stops)** to brighten dim night or interior scenes.
+
+![A photometric Target Light with the spot60.ies web file (a 60° downlight) and a glowing Standard material sphere lighting its surroundings, GI on.](img/v2_ies_glow.jpg)
 
 ### Glowing objects as lights
-Give an object a self-illuminated Standard material, a GPU PBR Material with emission, or a **VRayLightMtl**. With **Global illumination** on, it lights its surroundings with little noise (sampled directly). Glossy reflections of small glowing objects still need more samples.
+Give an object a self-illuminated Standard material or a GPU PBR Material with emission. With **Global illumination** on, it lights its surroundings with little noise (sampled directly), and rough GPU PBR surfaces reflect it with little noise too. Near-mirror reflections of small glowing objects still need more samples. Glowing instances glow but are not sampled as lights.
 
 ### Procedural maps
 
-- **On the GPU per pixel:** Noise, Checker, Gradient, Mix, Falloff (Towards/Away, Perpendicular/Parallel, Fresnel), Wood, Dent, Marble, Smoke, Cellular — in any slot, nested, and as bump.
-- **Exact match with Max:** Checker, Gradient, Mix, Falloff (except Fresnel, which cannot be checked outside a render).
-- **Same look, not identical:** Noise, Wood, Dent, Marble, Smoke, Cellular, Gradient's noise option (GPU Render uses its own noise functions).
+- **On the GPU per pixel:** Noise, Checker, Gradient, Mix, Falloff (Towards/Away, Perpendicular/Parallel, Fresnel), Wood, Dent, Marble, Smoke, Cellular, Output, RGB Tint, Color Correction, Composite, Waves, Speckle, Stucco and mental ray's Ambient/Reflective Occlusion — in any slot, nested, and as bump.
+- **Exact match with Max:** Checker, Gradient, Mix, Falloff (except Fresnel, which cannot be checked outside a render), Output (without colour-map curves), RGB Tint, Color Correction (Standard lightness), Composite and Waves. Each is checked against Max at 64 points when the scene is exported; if one differs, the older path is used and the log says so.
+- **Same look, not identical:** Noise, Wood, Dent, Marble, Smoke, Cellular, Speckle, Stucco, Gradient's noise option (GPU Render uses its own noise functions).
+- **Ambient occlusion map:** traced with up to 8 rays per shading point, so it is noisy at low sample counts and averages out with more samples; Reflective mode and the include/exclude lists are not used.
+- **Tiles** runs on the GPU: its layout - every row and tile edge, and each tile's colour (Holes, Random Shift, light Fade Variance) - is read from Max's own map, so the mortar stays sharp up close. Every Preset Type and row and column edits run on the GPU; Edge Roughness is left out (edges stay straight - in Max 2009 it is a slight effect). With strong Fade or Color Variance, or maps inside the tiles or mortar, it is baked into an image as before (exact, at bake resolution); with 3D maps inside it, it uses the older per-vertex method. Color Correction's Advanced lightness and Output colour curves also fall back.
 - **Approximations:** Smoke, Cellular.
 - Other 2D maps are baked into images automatically; a map tree containing an unsupported 3D map uses the older per-vertex method. The log names every map and how it was handled.
 
@@ -308,17 +529,64 @@ Give an object a self-illuminated Standard material, a GPU PBR Material with emi
 2. Render as usual. Only the rectangle is rendered — useful for test renders of a part of a high-resolution frame.
 3. Region renders must be started from the active viewport (a camera viewport works).
 
+### Texture memory
+
+Textures are the largest part of most scenes on the GPU. In order of preference:
+
+1. **Compress textures** (panel): 4-8x less memory, barely visible. Normal and bump maps stay uncompressed. Even without this option, GPU Render compresses textures by itself before it would shrink them.
+2. **Max texture size**: caps every texture's side (0 = no cap).
+3. Automatic shrinking: if the scene still doesn't fit, the largest textures are halved until it does (listed in the log).
+
+**Check scene** shows the memory a scene needs before rendering.
+
 ### High-resolution renders and buckets
 
 - Large images switch to bucket mode automatically when the frame buffers would not fit in GPU memory. Tick **Always render in buckets** to force it.
 - If a scene's textures are too big for the GPU, the largest are shrunk automatically (listed in the log). Set **Max texture size** to limit them yourself.
 - The panel shows GPU memory used by the scene and image buffers.
 
+### Motion blur
+
+1. Animate as usual, then tick **Motion blur, shutter (frames)** in the GPU Render panel. A shutter of 0.5 frames is like a film camera's 180° shutter; larger values blur more.
+2. Render. The log lists each moving object and says if the camera moves.
+
+- **Objects:** everything that moves or rotates during the shutter is blurred, including instances and scattered copies. To exclude an object, untick **Object Properties → Motion Blur → Enabled**.
+- **Camera:** blurs when the render camera moves or turns (rendering a camera view, not a perspective viewport).
+- **Changing shapes:** objects that change shape (Skin, Morpher, animated modifiers or parameters) are blurred along each vertex's path, from the shape at the shutter's start to its end. Not blurred: meshes whose number of faces changes during the shutter (the log says so), and changing shapes with per-vertex 3D maps.
+- **Limits:** moving objects with per-vertex 3D maps (Wood, Marble and similar in the diffuse slot) are not blurred. Lights and glowing objects that move light the scene from where they are at the frame.
+- Motion blur needs more samples: with GI off, GPU Render takes the **Paths per AA sample** setting anyway while motion blur is in use.
+
+### Render elements
+
+Add elements in **Render Setup → Render Elements** as with Scanline; give each an output file there to save it with the render.
+
+| Element | What it holds |
+|---|---|
+| Diffuse | Light reflected diffusely from what the camera sees, including bounce light and translucency. With **Lighting** unticked: the plain surface colour (maps, no light). |
+| Specular | Highlights of lights on what the camera sees. |
+| Reflection | Everything seen in reflections: mirror (Raytrace) reflections and GPU PBR glossy reflections. |
+| Refraction | Everything seen through glass and transmissive materials. |
+| Self-Illumination | Glowing surfaces seen directly. |
+| Background | The background or sky seen directly. |
+| Lighting | The diffuse light without the surface colour (noisy on very dark surfaces). |
+| Z Depth | White at **Z min**, black at **Z max** (the element's own settings), along the camera's view. |
+| Alpha | Coverage, as in the image's alpha. |
+| Object ID | The object's **Object ID** (Object Properties → G-Buffer) in Max's ID colours, or its wire colour. |
+| Material ID | The material's **Material Effects Channel**, in Max's ID colours. |
+
+The first six add up to the image, so they can be adjusted and recombined in compositing. Object ID, Material ID and Z Depth come from one ray through the centre of each pixel, so their edges are not antialiased (as usual for ID passes); cut-out leaves below 50% opacity are seen through.
+
+### Ambient occlusion and clay
+
+- **Ambient occlusion:** in Render Elements, click **Add** and pick **mr A&D Raw: Ambient Occlusion** (the mental ray element; GPU Render fills it with its own). Open areas are white, corners and contact areas dark, the background white. Set the ray length with **AO element distance** in the GPU Render panel: short rays show only small creases, long rays darken whole rooms. 0 picks 5% of the scene's size (the log shows the value). The element is not affected by exposure and is denoised.
+- **Clay render:** tick **Clay render** to replace every material with matt grey (glass becomes solid, glowing objects stop glowing). Opacity maps are kept, so cut-out leaves stay cut out. Lights, sky and all other settings are unchanged; untick to go back.
+
 ### Denoiser
 
 - On by default. **Strength** 1.0 = fully denoised, 0 = off.
 - Works best with at least 16 samples per pixel; very low sample counts can leave soft blotches in dark areas.
 - Runs on the GPU; very large images automatically use the CPU.
+- **Animation:** from the second frame of a render (Time Output: Active Time Segment or Range), each frame is blended with the previous one where they see the same surface, to stop flicker; pixels that newly come into view, and moving objects, use the current frame only. There is nothing to switch on.
 
 ![Denoiser test: 16 samples per pixel, denoised, and a 1,024-sample reference.](img/denoise_test.jpg)
 
@@ -331,16 +599,18 @@ Give an object a self-illuminated Standard material, a GPU PBR Material with emi
 |---|---|
 | Standard | Diffuse, specular, self-illumination, opacity, bump, raytraced reflection/refraction maps |
 | Multi/Sub-Object | By material ID |
-| GPU PBR Material | Full |
-| VRayMtl | Translucency and anisotropy are ignored; fog colour is a simple tint |
-| VRayLightMtl, VRayMtlWrapper, VRayOverrideMtl, VRay2SidedMtl | Base/front material used for the wrappers |
-| VRayBlendMtl | Base + up to 4 coats; additive mode as normal blending |
+| GPU PBR Material | Full, including absorption, translucency and anisotropy |
+| Translucent Shader (Standard) | Translucent colour and its map (not 3D maps) |
+| Motion blur | Moving and rotating objects, changing shapes, moving camera. Not: meshes whose face count changes, per-vertex 3D maps, moving lights |
+| Render elements | Diffuse, Specular, Reflection, Refraction, Self-Illumination, Background, Lighting, Z Depth, Alpha, Object ID, Material ID, Ambient Occlusion (mental ray's element). Not: Shadow, Matte, Atmosphere, Blend, Ink, Paint, Velocity |
+| Instances | Shared on the GPU when they have the same mesh and material; mirrored instances become ordinary triangles. Glowing instances glow, but only non-instanced glowing objects light the scene with GI |
+| V-Ray and other renderers' materials | Not supported: rendered grey, listed in the log and Check scene |
 
 ### Lights
-Omni, spot and direct lights (with decay, attenuation, area shadows), photometric lights (shapes), Skylight, VRayLight (plane, sphere, dome; mesh lights render as a plane), VRaySun, VRayIES (with profile), VRayShadow area shadows. Non-invisible VRayLights are not shown as visible shapes.
+Omni, spot and direct lights (with decay, attenuation, area shadows), photometric lights (real units, shapes, Uniform Diffuse distribution, IES profiles through the Web distribution), Skylight, Daylight with IES Sun and IES Sky, or mr Sun, mr Sky and mr Physical Sky (Haze, Multiplier, Red/Blue Tint, Saturation, Ground Color; not the sun disc in the background, Horizon Height/Blur or the Perez/CIE sky models). Exposure controls: all of Max's, applied to the finished image. V-Ray lights and shadow types are not supported (skipped, with a warning).
 
 ### Environment
-Bitmap (HDR or LDR, spherical or screen), VRaySky, VRayHDRI, and other maps (baked).
+Bitmap (HDR or LDR, spherical or screen) and other Max maps (baked). V-Ray maps are skipped.
 
 ---
 
@@ -358,7 +628,9 @@ Every render writes `%TEMP%\gpurender_log.txt`: each object, material and map an
 | GPU failed, used CPU: … | The GPU hit an error (e.g. out of memory); the CPU finished the image. |
 | Scene needs … MB of GPU memory | Set Max texture size (e.g. 2048) or reduce textures. |
 | map …: not on the GPU (…) | The map tree uses something not yet supported; the older method is used. |
-| IES file …: using a uniform light | The .ies file could not be read; check the path and file. |
+| IES web file …: using a uniform light | The .ies file could not be read; check the path and file. |
+| …: V-Ray material, not supported - rendered grey | Replace it with a Standard or GPU PBR Material. |
+| V-Ray light / map / object, not supported - skipped | Replace it with a Max light or map; V-Ray objects (proxies, fur) are not rendered. |
 
 ### The image is noisy
 Increase Antialiasing and Paths, lower the Noise threshold, and keep Denoise on. See "Getting a clean image".

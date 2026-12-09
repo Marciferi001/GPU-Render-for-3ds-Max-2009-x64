@@ -1,10 +1,10 @@
 if GR_TESTS == undefined do throw "GPU Render tests: run tests\\config.ms first (see tests/README.md)"
--- GPU Render phase 5: region, crop and blowup renders of the VRTest scene.
+-- GPU Render phase 5: region, crop and blowup renders of the base test scene.
 (
     local outDir = (GR_TESTS + @"output\")
     local log = createFile (outDir + "phase5_out.txt")
-    local cam = getNodeByName "VRTestCam"
-    local lt = getNodeByName "VRTestLight"
+    local cam = getNodeByName "TestCam"
+    local lt = getNodeByName "TestLight"
     if lt != undefined do lt.on = true
 
     fn grab rtype reg img logName cam log =

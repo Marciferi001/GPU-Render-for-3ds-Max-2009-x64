@@ -4,12 +4,12 @@
 
 LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_US
 
-IDD_GPURENDER_PANEL DIALOGEX 0, 0, 217, 296
+IDD_GPURENDER_PANEL DIALOGEX 0, 0, 217, 410
 STYLE DS_SETFONT | WS_CHILD | WS_VISIBLE
 FONT 8, "MS Sans Serif"
 BEGIN
-    LTEXT   "GPU Render 1.0", IDC_STATIC, 7, 6, 203, 10
-    LTEXT   "Ray tracing, path tracing, V-Ray, denoiser", IDC_STATIC, 7, 18, 203, 10
+    LTEXT   "GPU Render 2.0", IDC_STATIC, 7, 6, 203, 10
+    LTEXT   "Ray tracing, path tracing, denoiser", IDC_STATIC, 7, 18, 203, 10
     LTEXT   "", IDC_DEVICE, 7, 32, 203, 10
     CONTROL "Render on CPU (for comparison)", IDC_FORCE_CPU, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 7, 45, 203, 10
     LTEXT   "Antialiasing (samples per side):", IDC_STATIC, 7, 62, 120, 10
@@ -34,20 +34,41 @@ BEGIN
     LTEXT   "Noise threshold (GPU, 0 = off):", IDC_STATIC, 7, 164, 130, 10
     CONTROL "", IDC_NOISE_EDIT, "CustEdit", WS_TABSTOP, 140, 162, 30, 10
     CONTROL "", IDC_NOISE_SPIN, "SpinnerControl", 0x0, 171, 162, 7, 10
-    LTEXT   "Max texture size (pixels, 0 = full):", IDC_STATIC, 7, 178, 130, 10
-    CONTROL "", IDC_TEX_EDIT, "CustEdit", WS_TABSTOP, 140, 176, 30, 10
-    CONTROL "", IDC_TEX_SPIN, "SpinnerControl", 0x0, 171, 176, 7, 10
-    CONTROL "Always render in buckets (less GPU memory)", IDC_BUCKETS, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 7, 192, 203, 10
-    LTEXT   "Exposure (stops, + = brighter):", IDC_STATIC, 7, 208, 130, 10
-    CONTROL "", IDC_EXPO_EDIT, "CustEdit", WS_TABSTOP, 140, 206, 30, 10
-    CONTROL "", IDC_EXPO_SPIN, "SpinnerControl", 0x0, 171, 206, 7, 10
-    CONTROL "Denoise, strength:", IDC_DENOISE, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 7, 222, 120, 10
-    CONTROL "", IDC_DN_EDIT, "CustEdit", WS_TABSTOP, 140, 220, 30, 10
-    CONTROL "", IDC_DN_SPIN, "SpinnerControl", 0x0, 171, 220, 7, 10
-    LTEXT   "Nothing rendered yet.", IDC_INFO, 7, 236, 203, 56
+    LTEXT   "Time limit (seconds, 0 = none):", IDC_STATIC, 7, 178, 130, 10
+    CONTROL "", IDC_TLIMIT_EDIT, "CustEdit", WS_TABSTOP, 140, 176, 30, 10
+    CONTROL "", IDC_TLIMIT_SPIN, "SpinnerControl", 0x0, 171, 176, 7, 10
+    LTEXT   "Max texture size (pixels, 0 = full):", IDC_STATIC, 7, 192, 130, 10
+    CONTROL "", IDC_TEX_EDIT, "CustEdit", WS_TABSTOP, 140, 190, 30, 10
+    CONTROL "", IDC_TEX_SPIN, "SpinnerControl", 0x0, 171, 190, 7, 10
+    CONTROL "Compress textures (4-8x less GPU memory)", IDC_TEXCOMP, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 7, 204, 203, 10
+    CONTROL "Always render in buckets (less GPU memory)", IDC_BUCKETS, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 7, 220, 203, 10
+    LTEXT   "Exposure (stops, + = brighter):", IDC_STATIC, 7, 236, 130, 10
+    CONTROL "", IDC_EXPO_EDIT, "CustEdit", WS_TABSTOP, 140, 234, 30, 10
+    CONTROL "", IDC_EXPO_SPIN, "SpinnerControl", 0x0, 171, 234, 7, 10
+    CONTROL "Denoise, strength:", IDC_DENOISE, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 7, 250, 120, 10
+    CONTROL "", IDC_DN_EDIT, "CustEdit", WS_TABSTOP, 140, 248, 30, 10
+    CONTROL "", IDC_DN_SPIN, "SpinnerControl", 0x0, 171, 248, 7, 10
+    CONTROL "Depth of field (focus at target), f-stop:", IDC_DOF, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 7, 264, 132, 10
+    CONTROL "", IDC_FSTOP_EDIT, "CustEdit", WS_TABSTOP, 140, 264, 30, 10
+    CONTROL "", IDC_FSTOP_SPIN, "SpinnerControl", 0x0, 171, 264, 7, 10
+    LTEXT   "   Aperture blades (0 = round):", IDC_STATIC, 7, 278, 130, 10
+    CONTROL "", IDC_BLADES_EDIT, "CustEdit", WS_TABSTOP, 140, 278, 30, 10
+    CONTROL "", IDC_BLADES_SPIN, "SpinnerControl", 0x0, 171, 278, 7, 10
+    CONTROL "Motion blur, shutter (frames):", IDC_MBLUR, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 7, 292, 132, 10
+    CONTROL "", IDC_SHUTTER_EDIT, "CustEdit", WS_TABSTOP, 140, 292, 30, 10
+    CONTROL "", IDC_SHUTTER_SPIN, "SpinnerControl", 0x0, 171, 292, 7, 10
+    CONTROL "Clay render (grey material override)", IDC_CLAY, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 7, 306, 203, 10
+    LTEXT   "AO element distance (0 = auto):", IDC_STATIC, 7, 322, 130, 10
+    CONTROL "", IDC_AODIST_EDIT, "CustEdit", WS_TABSTOP, 140, 320, 30, 10
+    CONTROL "", IDC_AODIST_SPIN, "SpinnerControl", 0x0, 171, 320, 7, 10
+    PUSHBUTTON "Draft", IDC_PRESET_DRAFT, 7, 334, 42, 13
+    PUSHBUTTON "Preview", IDC_PRESET_PREVIEW, 52, 334, 42, 13
+    PUSHBUTTON "Final", IDC_PRESET_FINAL, 97, 334, 42, 13
+    PUSHBUTTON "Check scene", IDC_CHECK_SCENE, 150, 334, 60, 13
+    LTEXT   "Nothing rendered yet.", IDC_INFO, 7, 350, 203, 56
 END
 
-IDD_PBR_PANEL DIALOGEX 0, 0, 217, 150
+IDD_PBR_PANEL DIALOGEX 0, 0, 217, 198
 STYLE DS_SETFONT | WS_CHILD | WS_VISIBLE
 FONT 8, "MS Sans Serif"
 BEGIN
@@ -89,7 +110,27 @@ BEGIN
     CONTROL "", IDC_PBR_IOR_EDIT, "CustEdit", WS_TABSTOP, 150, 115, 32, 10
     CONTROL "", IDC_PBR_IOR_SPIN, "SpinnerControl", 0x0, 183, 115, 7, 10
 
-    LTEXT   "Rendered by GPU Render; the Material Editor shows a preview.", IDC_STATIC, 7, 134, 203, 10
+    LTEXT   "Absorption:", IDC_STATIC, 7, 133, 40, 10
+    CONTROL "", IDC_PBR_ABS_SWATCH, "ColorSwatch", 0x0, 46, 131, 30, 12
+    LTEXT   "after", IDC_STATIC, 80, 133, 18, 10
+    CONTROL "", IDC_PBR_ABSD_EDIT, "CustEdit", WS_TABSTOP, 100, 133, 40, 10
+    CONTROL "", IDC_PBR_ABSD_SPIN, "SpinnerControl", 0x0, 141, 133, 7, 10
+
+    LTEXT   "Translucency:", IDC_STATIC, 7, 149, 72, 10
+    CONTROL "", IDC_PBR_TRL_EDIT, "CustEdit", WS_TABSTOP, 80, 149, 32, 10
+    CONTROL "", IDC_PBR_TRL_SPIN, "SpinnerControl", 0x0, 113, 149, 7, 10
+    LTEXT   "tint", IDC_STATIC, 128, 149, 18, 10
+    CONTROL "", IDC_PBR_TRL_SWATCH, "ColorSwatch", 0x0, 146, 147, 24, 12
+    CONTROL "None", IDC_PBR_TRL_MAP, "CustButton", WS_TABSTOP, 173, 147, 37, 12
+
+    LTEXT   "Anisotropy:", IDC_STATIC, 7, 165, 72, 10
+    CONTROL "", IDC_PBR_ANISO_EDIT, "CustEdit", WS_TABSTOP, 80, 165, 32, 10
+    CONTROL "", IDC_PBR_ANISO_SPIN, "SpinnerControl", 0x0, 113, 165, 7, 10
+    LTEXT   "rotation", IDC_STATIC, 128, 165, 30, 10
+    CONTROL "", IDC_PBR_ANROT_EDIT, "CustEdit", WS_TABSTOP, 160, 165, 32, 10
+    CONTROL "", IDC_PBR_ANROT_SPIN, "SpinnerControl", 0x0, 193, 165, 7, 10
+
+    LTEXT   "Rendered by GPU Render; the Material Editor shows a preview.", IDC_STATIC, 7, 182, 203, 10
 END
 
 STRINGTABLE
@@ -115,4 +156,11 @@ BEGIN
     IDS_PBR_P_OPACMAP   "Opacity Map"
     IDS_PBR_P_TRANS     "Transmission"
     IDS_PBR_P_IOR       "IOR"
+    IDS_PBR_P_ABSCOL    "Absorption Color"
+    IDS_PBR_P_ABSDIST   "Absorption Distance"
+    IDS_PBR_P_TRL       "Translucency"
+    IDS_PBR_P_TRLCOL    "Translucency Color"
+    IDS_PBR_P_TRLMAP    "Translucency Map"
+    IDS_PBR_P_ANISO     "Anisotropy"
+    IDS_PBR_P_ANISOROT  "Anisotropy Rotation"
 END

@@ -26,5 +26,15 @@ tests/probes/list_textures.ms
 # Third-party textures (commercial library, not redistributable)
 tests/data/tex/
 
-# Test logs (contain local paths); the rendered images are kept
-tests/output/*.txt
+# Test renders and logs: local, large (hundreds of MB) and the logs contain
+# local paths. Only the empty folder is kept; tests/reference/ is published.
+tests/output/*
+!tests/output/.gitkeep
+
+# Release packages (upload them on GitHub Releases instead)
+Release/
+Release.zip
+
+# graphify (code knowledge graph) output and cache
+graphify-out/
+.graphify/

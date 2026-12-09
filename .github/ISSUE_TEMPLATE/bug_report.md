@@ -15,7 +15,6 @@ A short description, and what you expected instead.
 - 3ds Max version:
 - GPU(s) and driver version:
 - Windows version:
-- V-Ray version (if used):
 - GPU Render version / commit:
 
 **Log**

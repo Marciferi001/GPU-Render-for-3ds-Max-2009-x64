@@ -7,7 +7,7 @@ Thanks for helping! Bug reports, test scenes, fixes and new features are all wel
 - For anything bigger than a small fix, open an issue first so we can agree on the approach.
 - By contributing you agree that your work is released under the MIT licence (`LICENSE`).
 - Only submit code you wrote yourself or that is under a compatible licence. Do not copy
-  code from the 3ds Max SDK samples, V-Ray or other closed-source products, and do not
+  code from the 3ds Max SDK samples or closed-source products, and do not
   add textures, HDR skies or other assets you don't have the right to share.
 
 ## What you need
@@ -18,7 +18,7 @@ The toolchain is old, because 3ds Max 2009 is:
 |---|---|
 | Max plugin (`gpurender.dlr`) | Visual Studio 2005 **SP1**, 3ds Max 2009 x64 SDK |
 | CUDA back end (`gpurender_cuda.dll`) | CUDA Toolkit 8.0, Visual Studio 2015 |
-| Testing | 3ds Max 2009 x64, an NVIDIA GPU (Fermi or newer); V-Ray 1.50 for V-Ray tests |
+| Testing | 3ds Max 2009 x64, an NVIDIA GPU (Fermi or newer) |
 
 `build.bat` and `build_cuda.bat` take the SDK and Max folders from the `MAXSDK` and `MAXDIR`
 environment variables (see the top of `build.bat`).

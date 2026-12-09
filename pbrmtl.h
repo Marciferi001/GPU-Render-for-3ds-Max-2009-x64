@@ -19,11 +19,15 @@ enum
     pbr_normal_map, pbr_normal_strength, pbr_normal_flipgreen,
     pbr_emission_color, pbr_emission_strength, pbr_emission_map,
     pbr_opacity, pbr_opacity_map,
-    pbr_transmission, pbr_ior
+    pbr_transmission, pbr_ior,
+    pbr_absorb_color, pbr_absorb_dist,     // absorption inside (water, tinted glass)
+    pbr_transl, pbr_transl_color,          // translucency (leaves, paper, curtains)
+    pbr_transl_map,
+    pbr_aniso, pbr_aniso_rot               // anisotropy (brushed metal)
 };
 
 // Sub-texmap slots (Material Editor / Track View order)
-enum { PBR_MAP_BASE, PBR_MAP_METAL, PBR_MAP_ROUGH, PBR_MAP_NORMAL, PBR_MAP_EMISSION, PBR_MAP_OPACITY, PBR_NUM_MAPS };
+enum { PBR_MAP_BASE, PBR_MAP_METAL, PBR_MAP_ROUGH, PBR_MAP_NORMAL, PBR_MAP_EMISSION, PBR_MAP_OPACITY, PBR_MAP_TRANSL, PBR_NUM_MAPS };
 
 ClassDesc2* GetPbrMtlDesc();
 

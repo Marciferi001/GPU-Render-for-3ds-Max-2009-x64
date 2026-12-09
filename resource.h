@@ -27,6 +27,13 @@
 #define IDS_PBR_P_OPACMAP       25
 #define IDS_PBR_P_TRANS         26
 #define IDS_PBR_P_IOR           27
+#define IDS_PBR_P_ABSCOL        28
+#define IDS_PBR_P_ABSDIST       29
+#define IDS_PBR_P_TRL           30
+#define IDS_PBR_P_TRLCOL        31
+#define IDS_PBR_P_TRLMAP        32
+#define IDS_PBR_P_ANISO         33
+#define IDS_PBR_P_ANISOROT      34
 
 #define IDD_GPURENDER_PANEL     101
 #define IDD_PBR_PANEL           102
@@ -56,6 +63,24 @@
 #define IDC_DENOISE             1024
 #define IDC_DN_EDIT             1025
 #define IDC_DN_SPIN             1026
+#define IDC_DOF                 1027
+#define IDC_PRESET_DRAFT        1028
+#define IDC_PRESET_PREVIEW      1029
+#define IDC_PRESET_FINAL        1030
+#define IDC_CHECK_SCENE         1031
+#define IDC_FSTOP_EDIT          1032
+#define IDC_FSTOP_SPIN          1033
+#define IDC_MBLUR               1034
+#define IDC_SHUTTER_EDIT        1035
+#define IDC_SHUTTER_SPIN        1036
+#define IDC_TEXCOMP             1037
+#define IDC_CLAY                1038
+#define IDC_AODIST_EDIT         1039
+#define IDC_AODIST_SPIN         1040
+#define IDC_BLADES_EDIT         1041
+#define IDC_BLADES_SPIN         1042
+#define IDC_TLIMIT_EDIT         1043
+#define IDC_TLIMIT_SPIN         1044
 #define IDC_PBR_BASE_SWATCH     1100
 #define IDC_PBR_BASE_MAP        1101
 #define IDC_PBR_METAL_EDIT      1102
@@ -79,5 +104,16 @@
 #define IDC_PBR_TRANS_SPIN      1120
 #define IDC_PBR_IOR_EDIT        1121
 #define IDC_PBR_IOR_SPIN        1122
+#define IDC_PBR_ABS_SWATCH      1123
+#define IDC_PBR_ABSD_EDIT       1124
+#define IDC_PBR_ABSD_SPIN       1125
+#define IDC_PBR_TRL_EDIT        1126
+#define IDC_PBR_TRL_SPIN        1127
+#define IDC_PBR_TRL_SWATCH      1128
+#define IDC_PBR_TRL_MAP         1129
+#define IDC_PBR_ANISO_EDIT      1130
+#define IDC_PBR_ANISO_SPIN      1131
+#define IDC_PBR_ANROT_EDIT      1132
+#define IDC_PBR_ANROT_SPIN      1133
 
 #endif

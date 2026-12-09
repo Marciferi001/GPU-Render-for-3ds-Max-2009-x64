@@ -11,7 +11,7 @@
 #include <stddef.h>
 #include "rtcore.h"
 
-#define GRC_API_VERSION 8   // 8: own Wood/Dent/Marble (no noise table)
+#define GRC_API_VERSION 30  // 30: caustics (RtScene::photons); 29: wavefront, lightPicks, compact BVH / normals
 #define GRC_DLL_NAME "gpurender_cuda.dll"
 
 struct GrcDeviceInfo
@@ -37,6 +37,7 @@ struct GrcRenderStats
     double sceneMB;         // scene data per GPU
     double frameMB;         // frame buffers per GPU
     double freeMB;          // smallest free GPU memory before the render
+    int    timedOut;        // 1: stopped at the time limit
 };
 
 // Render options.
@@ -44,6 +45,10 @@ struct GrcOptions
 {
     int    bucketMode;      // 0 = automatic (by memory), 1 = always buckets
     int    bucketRows;      // rows per band in bucket mode (0 = automatic)
+    float* aov;             // render elements out: width*height*RT_AOV_COUNT*3 floats
+                            // (rtcore.h RT_AOV_*), averaged per pixel; NULL = none
+    float  timeLimit;       // seconds of tracing, then every pixel stops (0 = no limit)
+    int    wavefront;       // 1 = wavefront mode (small kernels per ray stage), 0 = one kernel
 };
 typedef int (__cdecl *GrcProgressFn)(void* user, const float* rgba, const unsigned char* rowDone, int rowsDone);
 

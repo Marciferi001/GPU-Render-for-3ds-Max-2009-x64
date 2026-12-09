@@ -19,6 +19,7 @@ struct RtSceneData
     std::vector<RtTexture>  textures;
     std::vector<unsigned int> texels;
     std::vector<RtBVHNode>  nodes;
+    std::vector<RtCNode>    cnodes;     // nodes as rendered (compact), made by BuildBVH
     std::vector<RtMaterial> materials;
     std::vector<RtLight>    lights;
     std::vector<RtProcOp>   procOps;    // procedural map programs
@@ -27,8 +28,28 @@ struct RtSceneData
     std::vector<float>      emitCdf;
     float                   emitTotal;
     std::vector<float>      iesData;    // IES candela tables
-    RtVec3                  exposure;   // camera exposure x white balance
-    float                   vignette;
+
+    // Instancing. Meshes are object-space triangles shared by instances;
+    // they are kept apart (meshTris...) until BuildBVH appends them after
+    // the world triangles and builds one BVH per mesh plus a top-level BVH
+    // over the instances.
+    struct MeshRange { int first, count, root; RtVec3 bmin, bmax; int deform, deformOff; };
+    std::vector<RtTri>      meshTris;
+    std::vector<RtTri>      meshTrisClose; // shape-changing meshes: triangles at shutter close (else unused)
+    std::vector<RtTri>      deformTris;    // built: those triangles, per deforming mesh, in leaf order
+    std::vector<RtTriShade> meshShade;
+    std::vector<RtTriUV>    meshUvs;
+    std::vector<RtTriColor> meshColors;  // empty unless a mesh needs them
+    std::vector<MeshRange>  meshes;
+    std::vector<RtInstance> instances;
+    std::vector<int>        instanceMesh;
+    std::vector<RtBVHNode>  tlas;
+    std::vector<RtCNode>    ctlas;      // tlas as rendered (compact)
+    int                     numWorldTris; // set by BuildBVH
+    int                     worldRoot;    // set by BuildBVH (-1 = no world triangles)
+    bool                    spatialSplits; // BuildBVH may split large triangles (SBVH)
+    int                     bvhDuplicates; // extra triangle references they made
+    RtVec3                  exposure;   // exposure multiplier
     RtVec3   ambient;
     RtVec3   background;
     RtCamera cam;
@@ -41,14 +62,15 @@ struct RtSceneData
     float    aaScale;
     int      maxDepth;
     int      giEnabled, giBounces, lightSamples, pathsPerSample;
+    int      lightPicks;           // many lights: lights shadow-tested per shading point (0 = all)
     float    skyMult, sampleClamp;
     RtVec3   skyColor;
     bool     hasSkylight;
 
     RtSceneData() : eps(1e-3f), envMode(RT_ENV_NONE), envW(0), envH(0), envCdfW(0), envCdfH(0),
-                    aaScale(1.0f), maxDepth(6), giEnabled(0), giBounces(2), lightSamples(4),
+                    aaScale(1.0f), maxDepth(6), giEnabled(0), giBounces(2), lightSamples(4), lightPicks(0),
                     pathsPerSample(1), skyMult(1.0f), sampleClamp(0.0f), hasSkylight(false),
-                    emitTotal(0.0f), vignette(0.0f)
+                    emitTotal(0.0f), numWorldTris(0), worldRoot(-1), spatialSplits(true), bvhDuplicates(0), motionBlur(0), aoDist(0.0f), frameSeed(0), photonTable(0), photonRadius(0.0f)
     {
         exposure = rtV(1.0f, 1.0f, 1.0f);
         ambient = background = skyColor = rtV(0.0f, 0.0f, 0.0f);
@@ -65,6 +87,11 @@ struct RtSceneData
     // line per shrunk texture.
     int LimitTextures(int maxSize, size_t maxTexels, std::vector<std::string>* log);
 
+    // Block-compresses textures (BC1, or BC3 where there is transparency):
+    // 8x / 4x less memory. keep[i] != 0: leave texture i as it is (normal
+    // and bump maps). Returns how many were compressed.
+    int CompressTextures(const std::vector<unsigned char>& keep);
+
     // Lists glowing triangles for light sampling. Call after BuildBVH.
     void BuildEmitters();
 
@@ -74,11 +101,65 @@ struct RtSceneData
     // Builds the sky importance-sampling tables from a lat-long envTexels.
     void BuildSkyCdf();
 
-    // Builds the BVH and reorders tris/shade to match. Sets eps.
+    // Adds a mesh for instancing (object-space triangles; colors may be
+    // empty). Returns its index.
+    // close (optional): the mesh's triangles at shutter close, for objects
+    // that change shape (motion blur); t holds them at shutter open.
+    int AddMesh(const std::vector<RtTri>& t, const std::vector<RtTriShade>& sh,
+                const std::vector<RtTriUV>& uv, const std::vector<RtTriColor>& col,
+                const std::vector<RtTri>* close = 0);
+    float aoDist;                  // ambient occlusion element: ray length (0 = off)
+    // Caustics (RtScene::photons), made by BuildPhotons.
+    std::vector<RtPhoton> photons;
+    std::vector<int>      photonCells;
+    int                   photonTable;
+    float                 photonRadius;
+    // Caustics: sends 'count' photons from the lights towards the glass and
+    // mirror objects (after BuildBVH) and keeps those that reach a diffuse
+    // surface through them. radius: of the gather (0 = 2% of the size of
+    // those objects). Returns the photons kept (0: no such objects, or no
+    // lights); sent and radius say how many went out and the radius used.
+    int BuildPhotons(int count, float radius, unsigned int seed, int& sent, float& radiusUsed);
+    unsigned int frameSeed;        // animation: noise pattern per frame (0 = still)
+    std::vector<RtFog> fogs;       // Max Fog effects (at most RT_MAX_FOGS used)
+
+    // Places mesh 'mesh' with the object -> world transform o2w (3x4,
+    // as rtXform) and its inverse w2o; 'object' indexes objects.
+    void AddInstance(int mesh, const float* o2w, const float* w2o, int object, int tag = -1, int motion = -1);
+
+    // Motion blur: an instance's object -> world transforms (3x4, as
+    // rtXform) at shutter open, middle and close. Returns the index to
+    // pass to AddInstance.
+    std::vector<RtInstMotion> motions;
+    int AddMotion(const float* o2wOpen, const float* o2wMid, const float* o2wClose);
+    int motionBlur;               // random ray times in the shutter
+
+    // Render elements: per Max object ("tag", in RtTriShade / RtInstance)
+    // its G-buffer ID and wire colour; per material its G-buffer
+    // (effects channel) ID. Host only.
+    std::vector<int>          tagGbuf;
+    std::vector<unsigned int> tagWire;
+    std::vector<int>          matGbuf;
+    int AddTag(int gbuf, unsigned int wire)
+    {
+        tagGbuf.push_back(gbuf); tagWire.push_back(wire);
+        return (int)tagGbuf.size() - 1;
+    }
+
+    // Builds the BVHs (world, each mesh, instances) and reorders the
+    // triangle data to match. Sets eps.
     void BuildBVH();
 
     // View of the data for the tracing functions.
     RtScene View() const;
 };
+
+// BVH cache (ActiveShade): while on, BuildBVH keeps every triangle range it
+// builds (the world triangles, each mesh) and reuses it when the next
+// build has a range with the same triangles - only the top level over the
+// instances is built again. Entries not used by the latest build are
+// dropped. RtBvhCacheClear() frees it.
+extern bool gRtBvhCache;
+void RtBvhCacheClear();
 
 #endif

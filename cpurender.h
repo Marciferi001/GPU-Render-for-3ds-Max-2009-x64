@@ -23,8 +23,9 @@ struct CpuRenderResult
     int  threads;
 };
 
-// Renders the scene into rgba (width*height*4 floats, row 0 = top).
+// Renders the scene into rgba (width*height*4 floats, row 0 = top), and
+// the render elements into aov (width*height*RT_AOV_COUNT*3) if not NULL.
 CpuRenderResult CpuRender(const RtScene& scene, int width, int height, int aaGrid,
-                          float* rgba, CpuRenderMonitor* monitor);
+                          float* rgba, CpuRenderMonitor* monitor, float* aov = NULL);
 
 #endif

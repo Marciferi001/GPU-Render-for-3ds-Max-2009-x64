@@ -20,7 +20,7 @@ if GR_TESTS == undefined do throw "GPU Render tests: run tests\\config.ms first 
     s.material = g
     local img = outDir + "falloff_gpu.png"
     if doesFileExist img do deleteFile img
-    render camera:(getNodeByName "VRTestCam") outputSize:[1280, 720] vfb:true outputfile:img
+    render camera:(getNodeByName "TestCam") outputSize:[1280, 720] vfb:true outputfile:img
     local dst = outDir + "falloff_log.txt"
     if doesFileExist dst do deleteFile dst
     copyFile (sysInfo.tempdir + "gpurender_log.txt") dst

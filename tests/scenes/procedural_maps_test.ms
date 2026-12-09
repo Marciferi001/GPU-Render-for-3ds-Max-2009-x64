@@ -4,7 +4,7 @@ if GR_TESTS == undefined do throw "GPU Render tests: run tests\\config.ms first 
 -- radial Gradient, Mix masked by a Checker, Falloff (Fresnel).
 (
     local outDir = (GR_TESTS + @"output\")
-    delete (for o in objects where matchPattern o.name pattern:"VRTest_?" or matchPattern o.name pattern:"PTest*" collect o)
+    delete (for o in objects where matchPattern o.name pattern:"Test_?" or matchPattern o.name pattern:"PTest*" collect o)
 
     fn stdMat nm = ( local m = StandardMaterial name:nm; m.diffuse = color 200 200 200; m.specularLevel = 30; m.glossiness = 30; m )
 
@@ -38,11 +38,11 @@ if GR_TESTS == undefined do throw "GPU Render tests: run tests\\config.ms first 
         local s = sphere radius:22 segs:48 mapcoords:true pos:[-162 + (i - 1) * 65, -170, 22] name:("PTest_" + i as string)
         s.material = mats[i]
     )
-    local lt = getNodeByName "VRTestLight"
+    local lt = getNodeByName "TestLight"
     if lt != undefined do lt.on = false
     local key = omniLight name:"PTestLight" pos:[-150, -450, 260] multiplier:1.0 castShadows:true
 
-    local cam = getNodeByName "VRTestCam"
+    local cam = getNodeByName "TestCam"
     local gpu = renderers.current
     fn grab img logName cam =
     (

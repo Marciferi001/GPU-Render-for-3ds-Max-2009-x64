@@ -179,13 +179,51 @@ static ParamBlockDesc2 gPbrParamBlk(pbr_params, _T("params"), 0, &gPbrDesc,
         p_range, 1.0f, 5.0f,
         p_ui, TYPE_SPINNER, EDITTYPE_FLOAT, IDC_PBR_IOR_EDIT, IDC_PBR_IOR_SPIN, 0.01f,
         end,
+    // Light passing through (transmission) fades to this colour after this
+    // distance, and keeps fading deeper in: white = clear.
+    pbr_absorb_color, _T("absorptionColor"), TYPE_RGBA, P_ANIMATABLE, IDS_PBR_P_ABSCOL,
+        p_default, Color(1.0f, 1.0f, 1.0f),
+        p_ui, TYPE_COLORSWATCH, IDC_PBR_ABS_SWATCH,
+        end,
+    pbr_absorb_dist, _T("absorptionDistance"), TYPE_WORLD, P_ANIMATABLE, IDS_PBR_P_ABSDIST,
+        p_default, 100.0f,
+        p_range, 0.001f, 1000000.0f,
+        p_ui, TYPE_SPINNER, EDITTYPE_UNIVERSE, IDC_PBR_ABSD_EDIT, IDC_PBR_ABSD_SPIN, SPIN_AUTOSCALE,
+        end,
+    // Share of the diffuse light that passes through to the other side
+    // (lit-through leaves), tinted by the base colour and this colour.
+    pbr_transl, _T("translucency"), TYPE_FLOAT, P_ANIMATABLE, IDS_PBR_P_TRL,
+        p_default, 0.0f,
+        p_range, 0.0f, 1.0f,
+        p_ui, TYPE_SPINNER, EDITTYPE_FLOAT, IDC_PBR_TRL_EDIT, IDC_PBR_TRL_SPIN, 0.01f,
+        end,
+    pbr_transl_color, _T("translucencyColor"), TYPE_RGBA, P_ANIMATABLE, IDS_PBR_P_TRLCOL,
+        p_default, Color(1.0f, 1.0f, 1.0f),
+        p_ui, TYPE_COLORSWATCH, IDC_PBR_TRL_SWATCH,
+        end,
+    pbr_transl_map, _T("translucencyMap"), TYPE_TEXMAP, 0, IDS_PBR_P_TRLMAP,
+        p_ui, TYPE_TEXMAPBUTTON, IDC_PBR_TRL_MAP,
+        p_subtexno, PBR_MAP_TRANSL,
+        end,
+    // Stretched highlights (brushed metal): 0 = round, 1 = most stretched,
+    // along the UVs' U direction turned by the rotation.
+    pbr_aniso, _T("anisotropy"), TYPE_FLOAT, P_ANIMATABLE, IDS_PBR_P_ANISO,
+        p_default, 0.0f,
+        p_range, 0.0f, 1.0f,
+        p_ui, TYPE_SPINNER, EDITTYPE_FLOAT, IDC_PBR_ANISO_EDIT, IDC_PBR_ANISO_SPIN, 0.01f,
+        end,
+    pbr_aniso_rot, _T("anisotropyRotation"), TYPE_FLOAT, P_ANIMATABLE, IDS_PBR_P_ANISOROT,
+        p_default, 0.0f,
+        p_range, -360.0f, 360.0f,
+        p_ui, TYPE_SPINNER, EDITTYPE_FLOAT, IDC_PBR_ANROT_EDIT, IDC_PBR_ANROT_SPIN, 1.0f,
+        end,
 
     end
 );
 
 static const ParamID kMapParams[PBR_NUM_MAPS] =
 {
-    pbr_base_map, pbr_metallic_map, pbr_roughness_map, pbr_normal_map, pbr_emission_map, pbr_opacity_map
+    pbr_base_map, pbr_metallic_map, pbr_roughness_map, pbr_normal_map, pbr_emission_map, pbr_opacity_map, pbr_transl_map
 };
 
 //---------------------------------------------------------------------
@@ -260,7 +298,7 @@ TSTR PbrMtl::GetSubTexmapSlotName(int i)
     static const int ids[PBR_NUM_MAPS] =
     {
         IDS_PBR_P_BASEMAP, IDS_PBR_P_METALMAP, IDS_PBR_P_ROUGHMAP,
-        IDS_PBR_P_NORMALMAP, IDS_PBR_P_EMITMAP, IDS_PBR_P_OPACMAP
+        IDS_PBR_P_NORMALMAP, IDS_PBR_P_EMITMAP, IDS_PBR_P_OPACMAP, IDS_PBR_P_TRLMAP
     };
     return (i >= 0 && i < PBR_NUM_MAPS) ? TSTR(GrGetString(ids[i])) : TSTR(_T(""));
 }
@@ -316,6 +354,7 @@ IOResult PbrMtl::Load(ILoad* iload)
 // Preview shading (Scanline / Material Editor)
 //---------------------------------------------------------------------
 static float Lum(const Color& c) { return 0.3f * c.r + 0.59f * c.g + 0.11f * c.b; }
+static float Clamp01(float x) { return x < 0.0f ? 0.0f : (x > 1.0f ? 1.0f : x); }
 
 void PbrMtl::Shade(ShadeContext& sc)
 {
@@ -333,7 +372,8 @@ void PbrMtl::Shade(ShadeContext& sc)
     float metal = metallic, rough = roughness, op = opacity;
     if (sc.doMaps)
     {
-        if (maps[PBR_MAP_BASE])  { AColor c = maps[PBR_MAP_BASE]->EvalColor(sc); base = Color(c.r, c.g, c.b); }
+        // Maps lie over their colour by their alpha, as in Max's materials.
+        if (maps[PBR_MAP_BASE])  { AColor c = maps[PBR_MAP_BASE]->EvalColor(sc); base = Color(c.r, c.g, c.b) + base * (1.0f - Clamp01(c.a)); }
         if (maps[PBR_MAP_METAL]) metal = Lum(maps[PBR_MAP_METAL]->EvalColor(sc));
         if (maps[PBR_MAP_ROUGH]) rough = Lum(maps[PBR_MAP_ROUGH]->EvalColor(sc));
         if (maps[PBR_MAP_OPACITY]) op = Lum(maps[PBR_MAP_OPACITY]->EvalColor(sc));
@@ -380,7 +420,7 @@ void PbrMtl::Shade(ShadeContext& sc)
     if (sc.doMaps && maps[PBR_MAP_EMISSION])
     {
         AColor c = maps[PBR_MAP_EMISSION]->EvalColor(sc);
-        emit = Color(c.r, c.g, c.b) * emissionStrength;
+        emit = (Color(c.r, c.g, c.b) + emissionColor * (1.0f - Clamp01(c.a))) * emissionStrength;
     }
 
     Color c = kd * (diff + sc.ambientLight) + spec + env + emit;

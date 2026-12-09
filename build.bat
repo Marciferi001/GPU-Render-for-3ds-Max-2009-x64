@@ -46,7 +46,7 @@ del /q build\*.* >nul 2>&1
 
 set CFLAGS=/nologo /c /O2 /Oy- /MD /EHa /GR /GS- /Gy /fp:fast /W3 /Zi /Fdbuild\gpurender.cpdb.pdb /Fobuild\ /I"%MAXSDK%\include" /D_SECURE_SCL=0 /DNDEBUG /DWIN32 /D_WINDOWS /DWIN64 /D_CRT_SECURE_NO_DEPRECATE /D_CRT_NONSTDC_NO_DEPRECATE /D_SCL_SECURE_NO_DEPRECATE /DISOLATION_AWARE_ENABLED=1 @"%MAXSDK%\ProjectSettings\AdditionalCompilerOptions64.txt"
 
-set LIBS=core.lib geom.lib maxutil.lib mesh.lib bmm.lib paramblk2.lib comctl32.lib user32.lib gdi32.lib kernel32.lib
+set LIBS=core.lib geom.lib maxutil.lib mesh.lib bmm.lib paramblk2.lib maxscrpt.lib comctl32.lib user32.lib gdi32.lib kernel32.lib
 
 call :step rc /d _M_AMD64 /i "%MAXSDK%\include" /fo build\gpurender.res gpurender.rc || goto fail
 call :step cl %CFLAGS% gpurender.cpp export.cpp rtbuild.cpp cpurender.cpp mapeval.cpp pbrmtl.cpp denoise.cpp || goto fail

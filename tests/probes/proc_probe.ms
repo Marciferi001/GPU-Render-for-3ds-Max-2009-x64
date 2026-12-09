@@ -1,7 +1,7 @@
 if GR_TESTS == undefined do throw "GPU Render tests: run tests\\config.ms first (see tests/README.md)"
 (
     local out = createFile (GR_TESTS + @"output\proc_probe.txt")
-    for c in #(Marble, Wood, Cellular, Smoke, Dent, Falloff, VRayPhysicalCamera) do
+    for c in #(Marble, Wood, Cellular, Smoke, Dent, Falloff) do
     (
         try
         (

@@ -17,6 +17,7 @@ struct Job
     const RtScene* scene;
     int width, height, aa;
     float* rgba;
+    float* aov;                   // render elements (RT_AOV_COUNT x rgb per pixel), or NULL
     unsigned char* rowDone;
     volatile LONG nextRow;
     volatile LONG rowsDone;
@@ -27,8 +28,24 @@ struct Job
 void RenderRow(Job& job, int y)
 {
     float* row = job.rgba + (size_t)y * job.width * 4;
+    if (!job.aov)
+    {
+        for (int x = 0; x < job.width; x++)
+            rtRenderPixel(*job.scene, x, y, job.aa, row + x * 4);
+        return;
+    }
+    const int na = RT_AOV_COUNT * 3;
+    const int n = rtSamplesPerPixel(*job.scene, job.aa);
+    const float inv = 1.0f / (float)n;
     for (int x = 0; x < job.width; x++)
-        rtRenderPixel(*job.scene, x, y, job.aa, row + x * 4);
+    {
+        float sum[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        float* a = job.aov + ((size_t)y * job.width + x) * na;
+        for (int q = 0; q < na; q++) a[q] = 0.0f;
+        rtRenderSamples(*job.scene, x, y, job.aa, 0, n, sum, a);
+        for (int c = 0; c < 4; c++) row[x * 4 + c] = sum[c] * inv;
+        for (int q = 0; q < na; q++) a[q] *= inv;
+    }
 }
 
 unsigned __stdcall Worker(void* arg)
@@ -59,7 +76,7 @@ unsigned __stdcall Worker(void* arg)
 } // namespace
 
 CpuRenderResult CpuRender(const RtScene& scene, int width, int height, int aaGrid,
-                          float* rgba, CpuRenderMonitor* monitor)
+                          float* rgba, CpuRenderMonitor* monitor, float* aov)
 {
     CpuRenderResult res;
     res.aborted = false;
@@ -73,6 +90,7 @@ CpuRenderResult CpuRender(const RtScene& scene, int width, int height, int aaGri
     job.height = height;
     job.aa = aaGrid < 1 ? 1 : aaGrid;
     job.rgba = rgba;
+    job.aov = aov;
     job.rowDone = &rowDone[0];
     job.nextRow = 0;
     job.rowsDone = 0;
