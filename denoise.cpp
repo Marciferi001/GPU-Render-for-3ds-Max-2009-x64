@@ -625,3 +625,284 @@ int TemporalFilter(float* rgba, const DenoiseGuide& g, const RtCamera& cam, Temp
     hist.normal = g.normal;
     return reused;
 }
+
+//---------------------------------------------------------------------
+// Post effects on the finished linear image (see denoise.h). They work on
+// scene-referred values (before Max's exposure control), so the amounts are
+// fractions of the light and do not depend on the scene's units.
+//---------------------------------------------------------------------
+namespace {
+
+// 3-channel image at reduced size.
+struct Small
+{
+    int w, h;
+    std::vector<float> p;      // rgb
+    Small() : w(0), h(0) {}
+    void Init(int W, int H) { w = W; h = H; p.assign((size_t)W * H * 3, 0.0f); }
+    float* At(int x, int y) { return &p[((size_t)y * w + x) * 3]; }
+};
+
+// Averages f x f blocks of rgba (or of another Small, fromSmall).
+static void Downsample(const float* rgba, int w, int h, int f, Small& out)
+{
+    out.Init((w + f - 1) / f, (h + f - 1) / f);
+    for (int y = 0; y < out.h; y++)
+        for (int x = 0; x < out.w; x++)
+        {
+            float s[3] = { 0.0f, 0.0f, 0.0f };
+            int n = 0;
+            for (int j = 0; j < f; j++)
+            {
+                int yy = y * f + j;
+                if (yy >= h) break;
+                for (int i = 0; i < f; i++)
+                {
+                    int xx = x * f + i;
+                    if (xx >= w) break;
+                    const float* c = rgba + ((size_t)yy * w + xx) * 4;
+                    s[0] += c[0]; s[1] += c[1]; s[2] += c[2]; n++;
+                }
+            }
+            float* o = out.At(x, y);
+            float k = n ? 1.0f / n : 0.0f;
+            o[0] = s[0] * k; o[1] = s[1] * k; o[2] = s[2] * k;
+        }
+}
+
+static void DownsampleSmall(Small& in, int f, Small& out)
+{
+    out.Init((in.w + f - 1) / f, (in.h + f - 1) / f);
+    for (int y = 0; y < out.h; y++)
+        for (int x = 0; x < out.w; x++)
+        {
+            float s[3] = { 0.0f, 0.0f, 0.0f };
+            int n = 0;
+            for (int j = 0; j < f && y * f + j < in.h; j++)
+                for (int i = 0; i < f && x * f + i < in.w; i++)
+                {
+                    const float* c = in.At(x * f + i, y * f + j);
+                    s[0] += c[0]; s[1] += c[1]; s[2] += c[2]; n++;
+                }
+            float* o = out.At(x, y);
+            float k = n ? 1.0f / n : 0.0f;
+            o[0] = s[0] * k; o[1] = s[1] * k; o[2] = s[2] * k;
+        }
+}
+
+// One box blur pass along rows (dx = 1) or columns, radius r, edges clamped.
+static void BoxPass(Small& im, int r, bool rows)
+{
+    if (r < 1) return;
+    const int n = rows ? im.w : im.h, lines = rows ? im.h : im.w;
+    std::vector<float> line((size_t)n * 3), out((size_t)n * 3);
+    const float inv = 1.0f / (2 * r + 1);
+    for (int l = 0; l < lines; l++)
+    {
+        for (int i = 0; i < n; i++)
+        {
+            const float* c = rows ? im.At(i, l) : im.At(l, i);
+            line[i * 3] = c[0]; line[i * 3 + 1] = c[1]; line[i * 3 + 2] = c[2];
+        }
+        float s[3] = { 0.0f, 0.0f, 0.0f };
+        for (int k = -r; k <= r; k++)
+        {
+            int i = k < 0 ? 0 : (k >= n ? n - 1 : k);
+            s[0] += line[i * 3]; s[1] += line[i * 3 + 1]; s[2] += line[i * 3 + 2];
+        }
+        for (int i = 0; i < n; i++)
+        {
+            out[i * 3] = s[0] * inv; out[i * 3 + 1] = s[1] * inv; out[i * 3 + 2] = s[2] * inv;
+            int a = i - r, b = i + r + 1;
+            a = a < 0 ? 0 : a;
+            b = b >= n ? n - 1 : b;
+            s[0] += line[b * 3] - line[a * 3];
+            s[1] += line[b * 3 + 1] - line[a * 3 + 1];
+            s[2] += line[b * 3 + 2] - line[a * 3 + 2];
+        }
+        for (int i = 0; i < n; i++)
+        {
+            float* c = rows ? im.At(i, l) : im.At(l, i);
+            c[0] = out[i * 3]; c[1] = out[i * 3 + 1]; c[2] = out[i * 3 + 2];
+        }
+    }
+}
+
+// Three box passes each way: close to a Gaussian of about this radius.
+static void Blur(Small& im, int r)
+{
+    int b = r / 2 > 0 ? r / 2 : 1;
+    for (int k = 0; k < 3; k++) { BoxPass(im, b, true); BoxPass(im, b, false); }
+}
+
+// Bilinear sample of a Small at full-image pixel (x, y), scale f.
+static void SampleUp(Small& s, int f, int x, int y, float* o)
+{
+    float fx = (x + 0.5f) / f - 0.5f, fy = (y + 0.5f) / f - 0.5f;
+    int x0 = (int)floorf(fx), y0 = (int)floorf(fy);
+    float tx = fx - x0, ty = fy - y0;
+    int x1 = x0 + 1, y1 = y0 + 1;
+    x0 = x0 < 0 ? 0 : (x0 >= s.w ? s.w - 1 : x0); x1 = x1 < 0 ? 0 : (x1 >= s.w ? s.w - 1 : x1);
+    y0 = y0 < 0 ? 0 : (y0 >= s.h ? s.h - 1 : y0); y1 = y1 < 0 ? 0 : (y1 >= s.h ? s.h - 1 : y1);
+    const float *a = s.At(x0, y0), *b = s.At(x1, y0), *c = s.At(x0, y1), *d = s.At(x1, y1);
+    for (int k = 0; k < 3; k++)
+        o[k] = (a[k] * (1.0f - tx) + b[k] * tx) * (1.0f - ty) + (c[k] * (1.0f - tx) + d[k] * tx) * ty;
+}
+
+// Streaks: each pixel gathers light along the spike directions, fading
+// with distance (a camera's diffraction / glare spikes).
+struct GlareTask : RowTask
+{
+    Small* in; Small* out;
+    int spikes, len;
+    float angle;
+    void Row(int y)
+    {
+        const int lines = spikes / 2 > 0 ? spikes / 2 : 1;
+        const float tau = len * 0.25f;
+        for (int x = 0; x < in->w; x++)
+        {
+            float s[3] = { 0.0f, 0.0f, 0.0f }, wsum = 0.0f;
+            for (int l = 0; l < lines; l++)
+            {
+                float a = angle + 3.14159265f * l / lines;
+                float dx = cosf(a), dy = sinf(a);
+                for (int t = 1; t <= len; t++)
+                {
+                    float w = expf(-t / tau);
+                    for (int sg = -1; sg <= 1; sg += 2)
+                    {
+                        int xx = (int)floorf(x + sg * dx * t + 0.5f), yy = (int)floorf(y + sg * dy * t + 0.5f);
+                        wsum += w;
+                        if (xx < 0 || yy < 0 || xx >= in->w || yy >= in->h) continue;
+                        const float* c = in->At(xx, yy);
+                        s[0] += c[0] * w; s[1] += c[1] * w; s[2] += c[2] * w;
+                    }
+                }
+            }
+            float* o = out->At(x, y);
+            float k = wsum > 0.0f ? 1.0f / wsum : 0.0f;
+            o[0] = s[0] * k; o[1] = s[1] * k; o[2] = s[2] * k;
+        }
+    }
+};
+
+static unsigned int PfxHash(unsigned int a)
+{
+    a ^= a >> 16; a *= 0x7feb352dU; a ^= a >> 15; a *= 0x846ca68bU; a ^= a >> 16;
+    return a;
+}
+
+static void Bilinear4(const float* src, int w, int h, float fx, float fy, int c, float& out)
+{
+    fx = fx < 0.0f ? 0.0f : (fx > w - 1.0f ? w - 1.0f : fx);
+    fy = fy < 0.0f ? 0.0f : (fy > h - 1.0f ? h - 1.0f : fy);
+    int x0 = (int)fx, y0 = (int)fy;
+    int x1 = x0 + 1 < w ? x0 + 1 : x0, y1 = y0 + 1 < h ? y0 + 1 : y0;
+    float tx = fx - x0, ty = fy - y0;
+    float a = src[((size_t)y0 * w + x0) * 4 + c], b = src[((size_t)y0 * w + x1) * 4 + c];
+    float d0 = src[((size_t)y1 * w + x0) * 4 + c], d1 = src[((size_t)y1 * w + x1) * 4 + c];
+    out = (a * (1.0f - tx) + b * tx) * (1.0f - ty) + (d0 * (1.0f - tx) + d1 * tx) * ty;
+}
+
+} // namespace
+
+void PostEffects(float* rgba, int w, int h, const PostFxSettings& s)
+{
+    if (w <= 0 || h <= 0) return;
+    const size_t n = (size_t)w * h;
+
+    // Lens distortion and chromatic aberration: one remap of the image.
+    if (s.distortion != 0.0f || s.chromatic != 0.0f)
+    {
+        std::vector<float> src(rgba, rgba + n * 4);
+        const float cx = 0.5f * (w - 1), cy = 0.5f * (h - 1);
+        const float rn = 1.0f / (0.25f * ((float)w * w + (float)h * h));      // r^2 = 1 at the corners
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++)
+            {
+                float dx = x - cx, dy = y - cy;
+                float r2 = (dx * dx + dy * dy) * rn;
+                float k = 1.0f + s.distortion * r2;              // > 0: barrel
+                float* o = rgba + ((size_t)y * w + x) * 4;
+                for (int c = 0; c < 3; c++)
+                {
+                    float kc = k * (1.0f + s.chromatic * (1 - c));   // red out, blue in
+                    Bilinear4(&src[0], w, h, cx + dx * kc, cy + dy * kc, c, o[c]);
+                }
+            }
+    }
+
+    // Bloom and glare: a fraction of all the light spread out, as a real
+    // lens does; very bright things (the sun, lamps) show it, dim ones don't.
+    if (s.bloom > 0.0f || (s.glare > 0.0f && s.glareSpikes >= 2))
+    {
+        Small q;
+        Downsample(rgba, w, h, 4, q);
+        Small bloom;
+        if (s.bloom > 0.0f)
+        {
+            bloom.Init(q.w, q.h);
+            const float base = (q.w > q.h ? q.w : q.h) * 0.004f * (s.bloomSize > 0.0f ? s.bloomSize : 1.0f);
+            const float radii[4] = { 1.0f, 3.0f, 8.0f, 20.0f }, wts[4] = { 0.4f, 0.3f, 0.2f, 0.1f };
+            for (int k = 0; k < 4; k++)
+            {
+                Small b = q;
+                int r = (int)(base * radii[k] + 0.5f);
+                Blur(b, r < 1 ? 1 : r);
+                for (size_t i = 0; i < b.p.size(); i++) bloom.p[i] += wts[k] * b.p[i];
+            }
+        }
+        Small g8, glare;
+        if (s.glare > 0.0f && s.glareSpikes >= 2)
+        {
+            DownsampleSmall(q, 2, g8);                       // 1/8 size
+            glare.Init(g8.w, g8.h);
+            GlareTask t;
+            t.in = &g8; t.out = &glare; t.spikes = s.glareSpikes;
+            t.len = (int)((g8.w > g8.h ? g8.w : g8.h) * 0.25f * (s.bloomSize > 0.0f ? s.bloomSize : 1.0f));
+            if (t.len < 2) t.len = 2;
+            t.angle = s.glareAngle * 3.14159265f / 180.0f;
+            ParallelRows(t, g8.h);
+        }
+        const float kb = s.bloom > 0.0f ? s.bloom : 0.0f;
+        const float kg = glare.w > 0 ? s.glare : 0.0f;
+        const float keep = 1.0f - kb - kg > 0.0f ? 1.0f - kb - kg : 0.0f;
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++)
+            {
+                float* o = rgba + ((size_t)y * w + x) * 4;
+                float b[3] = { 0.0f, 0.0f, 0.0f }, g[3] = { 0.0f, 0.0f, 0.0f };
+                if (kb > 0.0f) SampleUp(bloom, 4, x, y, b);
+                if (kg > 0.0f) SampleUp(glare, 8, x, y, g);
+                for (int c = 0; c < 3; c++) o[c] = o[c] * keep + kb * b[c] + kg * g[c];
+            }
+    }
+
+    // Film grain: per-pixel brightness noise, stronger in dark areas.
+    if (s.grain > 0.0f)
+        for (size_t i = 0; i < n; i++)
+        {
+            unsigned int hsh = PfxHash((unsigned int)i * 2654435761U ^ s.seed);
+            float u1 = (hsh & 0xffff) / 65535.0f, u2 = (hsh >> 16) / 65535.0f;
+            float nz = (u1 + u2 - 1.0f);                     // -1..1, triangular
+            float* o = rgba + i * 4;
+            float m = 1.0f + s.grain * 0.5f * nz;
+            if (m < 0.0f) m = 0.0f;
+            o[0] *= m; o[1] *= m; o[2] *= m;
+        }
+
+    // Filmic tone curve (ACES fit): bright values roll off smoothly to white.
+    if (s.filmic)
+        for (size_t i = 0; i < n; i++)
+        {
+            float* o = rgba + i * 4;
+            for (int c = 0; c < 3; c++)
+            {
+                float x = o[c] * 0.6f;
+                x = x < 0.0f ? 0.0f : x;
+                float v = (x * (2.51f * x + 0.03f)) / (x * (2.43f * x + 0.59f) + 0.14f);
+                o[c] = v > 1.0f ? 1.0f : v;
+            }
+        }
+}

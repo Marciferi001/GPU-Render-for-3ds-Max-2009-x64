@@ -18,6 +18,7 @@
 #include "export.h"
 #include "cpurender.h"
 #include "grc_api.h"
+#include "grscene.h"
 #include "pbrmtl.h"
 #include "denoise.h"
 #include "renderelements.h"
@@ -28,8 +29,10 @@
 #include "stdmat.h"
 #include "interactiverender.h"
 #include <stdarg.h>
+#include <process.h>
 #include <stdio.h>
 #include <vector>
+#include <string>
 #include <algorithm>
 
 #define GPURENDER_CLASS_ID Class_ID(0x5a3c71e2, 0x1f9b4d06)
@@ -48,116 +51,451 @@ static TCHAR* GetString(int id)
 TCHAR* GrGetString(int id) { return GetString(id); }
 
 //---------------------------------------------------------------------
-// CUDA back end, loaded at runtime from gpurender_cuda.dll next to
-// this plugin. If it is missing or no CUDA device works, we render on
-// the CPU instead.
+// CUDA back ends, loaded at runtime from the DLLs next to this plugin, one
+// per CUDA toolkit (grc_api.h). Every GPU goes to the newest back end with
+// native code for it (else the newest that can run it at all), so a mix of
+// old and new cards uses several back ends at once. With none, the CPU.
 //---------------------------------------------------------------------
+struct GrBackend
+{
+    const char*   file;
+    const TCHAR*  label;
+    int           ccMin, ccMax;          // native code (compute capability x 10)
+    HMODULE       module;
+    GrcDeviceInfoFn fnDeviceInfo;
+    GrcRenderFn   fnRender;
+    GrcDenoiseFn  fnDenoise;
+    int           devices;
+    TSTR          status;                // why it isn't used, if it isn't
+};
+
+struct GrGpu                             // one physical GPU
+{
+    GrcDeviceInfo info;
+    int backend, local;                  // its back end, and its number there
+};
+
 class GpuBridge
 {
 public:
-    GpuBridge() : module(NULL), tried(false), devices(0), minMem(0),
-                  fnDeviceCount(NULL), fnDeviceInfo(NULL), fnRender(NULL), fnDenoise(NULL) {}
+    GpuBridge() : tried(false) {}
 
-    // GPU denoising; false if unavailable or it failed (use the CPU then).
+    // GPU denoising (first back end with a GPU); false if unavailable or it failed.
     bool Denoise(float* rgba, const DenoiseGuide& g, float strength, TSTR& error)
     {
-        if (!Available() || !fnDenoise) return false;
+        if (!Available()) return false;
+        GrBackend& be = backends[gpus[0].backend];
+        if (!be.fnDenoise) return false;
         char err[256] = { 0 };
-        int r = fnDenoise(rgba, &g.normal[0], &g.depth[0], &g.albedo[0], g.w, g.h, strength, err, sizeof(err));
+        int r = be.fnDenoise(rgba, &g.normal[0], &g.depth[0], &g.albedo[0], g.w, g.h, strength, err, sizeof(err));
         error = err;
         return r == GRC_OK;
     }
 
-    // Memory of the smallest GPU, in bytes (0 if none).
-    size_t MinMemory() { Load(); return minMem; }
-
-    bool Available()
+    // Memory of the smallest selected GPU, in bytes (0 if none).
+    size_t MinMemory(unsigned mask)
     {
         Load();
-        return fnRender != NULL && devices > 0;
+        size_t m = 0;
+        for (int d = 0; d < (int)gpus.size(); d++)
+            if (Selected(mask, d) && (m == 0 || gpus[d].info.memBytes < m)) m = gpus[d].info.memBytes;
+        return m;
     }
 
-    const TSTR& Status() { Load(); return status; }
+    bool Available() { Load(); return !gpus.empty(); }
+    int DeviceCount() { Load(); return (int)gpus.size(); }
+    static bool Selected(unsigned mask, int d) { return mask == 0u || (d < 32 && ((mask >> d) & 1u)); }
+    const TCHAR* BackendLabel(int b) { Load(); return backends[b].label; }
 
-    int Render(const RtScene& scene, int width, int height, int aa, float noise, const GrcOptions& opt,
-               float* rgba, GrcProgressFn progress, void* user, TSTR& error, GrcRenderStats& stats)
+    // The back ends a selection uses, and each one's own device mask.
+    int Split(unsigned mask, std::vector<int>& be, std::vector<unsigned>& local)
     {
+        Load();
+        be.clear(); local.clear();
+        for (int d = 0; d < (int)gpus.size(); d++)
+        {
+            if (!Selected(mask, d)) continue;
+            size_t k = 0;
+            while (k < be.size() && be[k] != gpus[d].backend) k++;
+            if (k == be.size()) { be.push_back(gpus[d].backend); local.push_back(0u); }
+            local[k] |= 1u << gpus[d].local;
+        }
+        return (int)be.size();
+    }
+
+    int RenderOn(int b, unsigned localMask, const RtScene& scene, int width, int height, int aa, float noise,
+                 const GrcOptions& opt, float* rgba, GrcProgressFn progress, void* user, TSTR& error, GrcRenderStats& stats)
+    {
+        GrcOptions o = opt;
+        o.deviceMask = localMask;
         char err[512] = { 0 };
-        int r = fnRender(&scene, width, height, aa, noise, &opt, rgba, progress, user, err, sizeof(err), &stats);
+        int r = backends[b].fnRender(&scene, width, height, aa, noise, &o, rgba, progress, user, err, sizeof(err), &stats);
+        if (r == GRC_OK && stats.optixFailed > 0)
+        {
+            GrLog(_T("OptiX: couldn't start (%hs); the hit search used CUDA"), err);
+            err[0] = 0;
+        }
+        else if (r == GRC_OK && stats.optix > 0)
+            GrLog(_T("OptiX: hit search on the RT cores (%d GPU%s)"), stats.optix, stats.optix == 1 ? _T("") : _T("s"));
+        if (stats.gpuReset > 0)
+            GrLog(_T("GPU: %d GPU%s left unusable by an earlier failed render, reset before this one"),
+                  stats.gpuReset, stats.gpuReset == 1 ? _T("") : _T("s"));
         error = err;
         return r;
     }
 
+
+    // "GPU: 2 x Quadro 6000", "GPU 1: Quadro 6000", "GPUs 0, 2: ..."
+    TSTR Describe(unsigned mask)
+    {
+        Load();
+        TSTR s;
+        if (gpus.empty()) return status;
+        int n = 0, first = -1;
+        bool same = true;
+        for (int d = 0; d < (int)gpus.size(); d++)
+            if (Selected(mask, d))
+            {
+                if (first < 0) first = d;
+                else if (strcmp(gpus[d].info.name, gpus[first].info.name) != 0) same = false;
+                n++;
+            }
+        if (n == 0) { s = _T("GPU: none of the selected GPUs is installed"); return s; }
+        if (n == (int)gpus.size() && same)
+        {
+            if (n == 1) s.printf(_T("GPU: %hs"), gpus[first].info.name);
+            else s.printf(_T("GPU: %d x %hs"), n, gpus[first].info.name);
+            return s;
+        }
+        TSTR nums, names;
+        for (int d = 0; d < (int)gpus.size(); d++)
+            if (Selected(mask, d))
+            {
+                TSTR a, c;
+                a.printf(_T("%s%d"), nums.Length() ? _T(", ") : _T(""), d);
+                c.printf(_T("%s%hs"), names.Length() ? _T(", ") : _T(""), gpus[d].info.name);
+                nums += a; names += c;
+            }
+        s.printf(_T("%s %s: %s"), n == 1 ? _T("GPU") : _T("GPUs"), nums.data(), names.data());
+        return s;
+    }
+
+    // "0: Quadro 6000 (CUDA 8)" for the panel's GPU menu.
+    TSTR MenuName(int d)
+    {
+        Load();
+        TSTR s;
+        if (d >= 0 && d < (int)gpus.size())
+            s.printf(_T("%d: %hs (%s)"), d, gpus[d].info.name, backends[gpus[d].backend].label);
+        return s;
+    }
+
+    // A line per GPU (number, name, compute capability, memory, back end,
+    // used or not), then a line per back end that isn't used and why.
+    TSTR List(unsigned mask)
+    {
+        Load();
+        TSTR s;
+        for (int d = 0; d < (int)gpus.size(); d++)
+        {
+            const GrcDeviceInfo& i = gpus[d].info;
+            TSTR one;
+            one.printf(_T("%d: %hs, compute %d.%d, %d MB, %s, %s\n"), d, i.name, i.ccMajor, i.ccMinor,
+                       (int)(i.memBytes >> 20), backends[gpus[d].backend].label, Selected(mask, d) ? _T("used") : _T("not used"));
+            s += one;
+        }
+        for (size_t b = 0; b < backends.size(); b++)
+        {
+            bool used = false;
+            for (size_t d = 0; d < gpus.size(); d++) used = used || gpus[d].backend == (int)b;
+            if (used) continue;
+            TSTR one;
+            one.printf(_T("%s: %s\n"), backends[b].label, backends[b].status.data());
+            s += one;
+        }
+        if (gpus.empty()) s += status;
+        return s;
+    }
+
+    // Benchmark: renders a scene file's scene on GPU d alone. Returns the
+    // report line (name, back end, seconds, mean brightness, checksum).
+    TSTR Bench(int d, const GrsFile& f)
+    {
+        Load();
+        TSTR line;
+        if (d < 0 || d >= (int)gpus.size()) return line;
+        const GrcDeviceInfo& i = gpus[d].info;
+        GrcOptions o;
+        memset(&o, 0, sizeof(o));
+        o.bucketMode = f.set.bucketMode; o.bucketRows = f.set.bucketRows;
+        o.wavefront = f.set.wavefront; o.timeLimit = f.set.timeLimit;
+        std::vector<float> rgba((size_t)f.set.width * f.set.height * 4, 0.0f);
+        GrcRenderStats st;
+        memset(&st, 0, sizeof(st));
+        TSTR err;
+        LARGE_INTEGER q0, q1, fq;
+        QueryPerformanceFrequency(&fq); QueryPerformanceCounter(&q0);
+        int r = RenderOn(gpus[d].backend, 1u << gpus[d].local, f.scene, f.set.width, f.set.height, f.set.aa,
+                         f.set.noise, o, &rgba[0], NULL, NULL, err, st);
+        QueryPerformanceCounter(&q1);
+        double secs = (double)(q1.QuadPart - q0.QuadPart) / (double)fq.QuadPart;
+        if (r != GRC_OK)
+        {
+            line.printf(_T("GPU %d: %hs (%s): failed: %s\n"), d, i.name, backends[gpus[d].backend].label, err.data());
+            return line;
+        }
+        double mean = 0.0;
+        unsigned sum = grsChecksum(&rgba[0], f.set.width, f.set.height, mean);
+        line.printf(_T("GPU %d: %hs, compute %d.%d (%s): %.2f s, mean %.4f, checksum %08x\n"), d, i.name,
+                    i.ccMajor, i.ccMinor, backends[gpus[d].backend].label, secs, mean, sum);
+        return line;
+    }
+
 private:
-    HMODULE module;
     bool tried;
-    int devices;
-    size_t minMem;
+    std::vector<GrBackend> backends;
+    std::vector<GrGpu> gpus;             // in PCI order (the same in every back end)
     TSTR status;
-    GrcDeviceCountFn fnDeviceCount;
-    GrcDeviceInfoFn  fnDeviceInfo;
-    GrcRenderFn      fnRender;
-    GrcDenoiseFn     fnDenoise;
+
+    static bool Native(const GrBackend& b, const GrcDeviceInfo& i)
+    {
+        int cc = i.ccMajor * 10 + i.ccMinor;
+        return cc >= b.ccMin && cc <= b.ccMax;
+    }
+
+    void LoadOne(const char* file, const TCHAR* label, int ccMin, int ccMax)
+    {
+        GrBackend b;
+        b.file = file; b.label = label; b.ccMin = ccMin; b.ccMax = ccMax;
+        b.module = NULL; b.fnDeviceInfo = NULL; b.fnRender = NULL; b.fnDenoise = NULL; b.devices = 0;
+
+        TCHAR path[MAX_PATH];
+        DWORD n = GetModuleFileName(hInstance, path, MAX_PATH);
+        while (n > 0 && path[n - 1] != _T('\\')) n--;
+        path[n] = 0;
+        TSTR name;
+        name.printf(_T("%hs"), file);
+        _tcsncat(path, name.data(), MAX_PATH - n - 1);
+        if (GetFileAttributes(path) == INVALID_FILE_ATTRIBUTES) return;     // not installed: not listed
+
+        b.module = LoadLibraryEx(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+        if (!b.module)
+        {
+            b.status.printf(_T("%hs failed to load (error %u)"), file, (unsigned)GetLastError());
+            backends.push_back(b);
+            return;
+        }
+        GrcApiVersionFn fnVersion = (GrcApiVersionFn)GetProcAddress(b.module, "grcApiVersion");
+        GrcDeviceCountFn fnCount = (GrcDeviceCountFn)GetProcAddress(b.module, "grcDeviceCount");
+        GrcLayoutFn fnLayout = (GrcLayoutFn)GetProcAddress(b.module, "grcLayout");
+        b.fnDeviceInfo = (GrcDeviceInfoFn)GetProcAddress(b.module, "grcDeviceInfo");
+        b.fnRender = (GrcRenderFn)GetProcAddress(b.module, "grcRender");
+        b.fnDenoise = (GrcDenoiseFn)GetProcAddress(b.module, "grcDenoise");
+        if (!fnVersion || !fnCount || !b.fnDeviceInfo || !b.fnRender || !fnLayout || fnVersion() != GRC_API_VERSION)
+        {
+            b.status.printf(_T("%hs is the wrong version"), file);
+            b.fnRender = NULL;
+            backends.push_back(b);
+            return;
+        }
+        unsigned mine[GRC_LAYOUT_COUNT], theirs[GRC_LAYOUT_COUNT];
+        grcLayoutSizes(mine);
+        memset(theirs, 0, sizeof(theirs));
+        if (fnLayout(theirs, GRC_LAYOUT_COUNT) != GRC_LAYOUT_COUNT || memcmp(mine, theirs, sizeof(mine)) != 0)
+        {
+            int k = 0;
+            while (k < GRC_LAYOUT_COUNT && mine[k] == theirs[k]) k++;
+            b.status.printf(_T("%hs lays out the scene differently (struct %d: %u bytes, plugin %u) - not used"),
+                            file, k, k < GRC_LAYOUT_COUNT ? theirs[k] : 0u, k < GRC_LAYOUT_COUNT ? mine[k] : 0u);
+            b.fnRender = NULL;
+            backends.push_back(b);
+            return;
+        }
+        b.devices = fnCount();
+        if (b.devices <= 0) b.status = _T("no GPU it can use (or the driver is too old for it)");
+        int bi = (int)backends.size();
+        backends.push_back(b);
+        for (int d = 0; d < b.devices; d++)
+        {
+            GrcDeviceInfo info;
+            memset(&info, 0, sizeof(info));
+            if (!b.fnDeviceInfo(d, &info)) continue;
+            size_t k = 0;
+            while (k < gpus.size() && !(gpus[k].info.pciDomain == info.pciDomain && gpus[k].info.pciBus == info.pciBus
+                                         && gpus[k].info.pciDevice == info.pciDevice))
+                k++;
+            if (k == gpus.size())
+            {
+                GrGpu g;
+                g.info = info; g.backend = bi; g.local = d;
+                gpus.push_back(g);
+            }
+            // Back ends load oldest first: a newer one takes the card when it
+            // has native code for it, or when the older one hasn't either.
+            else if (Native(backends[bi], info) || !Native(backends[gpus[k].backend], gpus[k].info))
+            {
+                gpus[k].backend = bi;
+                gpus[k].local = d;
+            }
+        }
+    }
 
     void Load()
     {
         if (tried) return;
         tried = true;
-
-        // Look next to this plugin.
-        TCHAR path[MAX_PATH];
-        DWORD n = GetModuleFileName(hInstance, path, MAX_PATH);
-        while (n > 0 && path[n - 1] != _T('\\')) n--;
-        path[n] = 0;
-        _tcsncat(path, _T(GRC_DLL_NAME), MAX_PATH - n - 1);
-
-        module = LoadLibraryEx(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
-        if (!module)
+        LoadOne(GRC_DLL_CUDA8, _T("CUDA 8"), 20, 52);
+        if (backends.empty() || strcmp(backends[0].file, GRC_DLL_CUDA8) != 0)
+            LoadOne(GRC_DLL_LEGACY, _T("CUDA 8"), 20, 52);
+        LoadOne(GRC_DLL_CUDA11, _T("CUDA 11"), 35, 86);
+        LoadOne(GRC_DLL_CUDA12, _T("CUDA 12"), 50, 120);
+        LoadOne(GRC_DLL_OPTIX, _T("OptiX"), 75, 120);    // last: takes Turing and newer
+        // PCI order: the same numbers whichever back ends are installed.
+        for (size_t i = 1; i < gpus.size(); i++)
+            for (size_t j = i; j > 0; j--)
+            {
+                const GrcDeviceInfo& x = gpus[j - 1].info;
+                const GrcDeviceInfo& y = gpus[j].info;
+                bool after = x.pciDomain != y.pciDomain ? x.pciDomain > y.pciDomain
+                           : x.pciBus != y.pciBus ? x.pciBus > y.pciBus : x.pciDevice > y.pciDevice;
+                if (!after) break;
+                GrGpu t = gpus[j - 1]; gpus[j - 1] = gpus[j]; gpus[j] = t;
+            }
+        if (gpus.empty())
         {
-            DWORD e = GetLastError();
-            if (e == ERROR_MOD_NOT_FOUND || e == ERROR_FILE_NOT_FOUND)
-                status = _T("CPU (gpurender_cuda.dll not found)");
+            if (backends.empty()) status = _T("CPU (no gpurender_cuda*.dll found)");
             else
-                status.printf(_T("CPU (CUDA DLL failed to load, error %u)"), (unsigned)e);
-            return;
+            {
+                status = _T("CPU (");
+                for (size_t b = 0; b < backends.size(); b++)
+                {
+                    TSTR one;
+                    one.printf(_T("%s%s: %s"), b ? _T("; ") : _T(""), backends[b].label, backends[b].status.data());
+                    status += one;
+                }
+                status += _T(")");
+            }
         }
-
-        GrcApiVersionFn fnVersion = (GrcApiVersionFn)GetProcAddress(module, "grcApiVersion");
-        fnDeviceCount = (GrcDeviceCountFn)GetProcAddress(module, "grcDeviceCount");
-        fnDeviceInfo  = (GrcDeviceInfoFn)GetProcAddress(module, "grcDeviceInfo");
-        fnRender      = (GrcRenderFn)GetProcAddress(module, "grcRender");
-        fnDenoise     = (GrcDenoiseFn)GetProcAddress(module, "grcDenoise");
-        if (!fnVersion || !fnDeviceCount || !fnDeviceInfo || !fnRender || fnVersion() != GRC_API_VERSION)
-        {
-            fnRender = NULL;
-            status = _T("CPU (CUDA DLL is the wrong version)");
-            return;
-        }
-
-        devices = fnDeviceCount();
-        if (devices <= 0)
-        {
-            status = _T("CPU (no CUDA device / driver too old)");
-            return;
-        }
-
-        GrcDeviceInfo info;
-        for (int d = 0; d < devices; d++)
-        {
-            memset(&info, 0, sizeof(info));
-            if (fnDeviceInfo(d, &info) && (minMem == 0 || info.memBytes < minMem))
-                minMem = info.memBytes;
-        }
-        memset(&info, 0, sizeof(info));
-        fnDeviceInfo(0, &info);
-        if (devices == 1)
-            status.printf(_T("GPU: %s"), info.name);
-        else
-            status.printf(_T("GPU: %d x %s"), devices, info.name);
     }
 };
 
 static GpuBridge gGpu;
+
+// The plugin's folder (with the trailing backslash).
+// The real Windows version (GetVersionEx says 6.2 on Windows 10/11 to
+// programs without a manifest for them). Numbers only; the service-pack
+// text stays as GetVersionEx gave it.
+static void GrRealVersion(OSVERSIONINFOEX& os)
+{
+    typedef LONG (WINAPI* RtlGetVersionFn)(OSVERSIONINFOEXW*);
+    RtlGetVersionFn fn = (RtlGetVersionFn)GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlGetVersion");
+    OSVERSIONINFOEXW w;
+    memset(&w, 0, sizeof(w));
+    w.dwOSVersionInfoSize = sizeof(w);
+    if (fn && fn(&w) == 0)
+    {
+        os.dwMajorVersion = w.dwMajorVersion; os.dwMinorVersion = w.dwMinorVersion; os.dwBuildNumber = w.dwBuildNumber;
+    }
+}
+
+static TSTR GrPluginDir()
+{
+    TCHAR path[MAX_PATH];
+    DWORD n = GetModuleFileName(hInstance, path, MAX_PATH);
+    while (n > 0 && path[n - 1] != _T('\\')) n--;
+    path[n] = 0;
+    return TSTR(path);
+}
+
+// A path as a char string (the scene file functions are char-only).
+static std::string GrNarrow(const TCHAR* t)
+{
+#ifdef _UNICODE
+    char buf[MAX_PATH * 2];
+    WideCharToMultiByte(CP_ACP, 0, t, -1, buf, sizeof(buf), NULL, NULL);
+    return std::string(buf);
+#else
+    return std::string(t);
+#endif
+}
+
+// GPURender.saveScene "<file>": the next render also writes its exported
+// scene and settings there (a .grs file for grtest.exe), then forgets it.
+static TSTR gSaveScenePath;
+
+// Which GPUs render: bit i = CUDA device i, 0 = all. Saved per machine (not
+// with the scene, which may move to a PC with other cards) in
+// plugcfg\gpurender.ini, [GPUs] use = all | 0,2,...
+static unsigned gDevMask = 0u;
+static bool gDevMaskRead = false;
+
+static TSTR GrIniPath()
+{
+    TSTR p = GetCOREInterface()->GetDir(APP_PLUGCFG_DIR);
+    p += _T("\\gpurender.ini");
+    return p;
+}
+
+// "all" -> 0; "0,2" -> bits 0 and 2; ",cpu" adds the CPU (cpu = true). False if a
+// part is not a number 0..31, "all" or "cpu", or no GPU is named.
+static bool GrParseDevices(const TCHAR* text, unsigned& mask, bool& cpu)
+{
+    TSTR t(text ? text : _T(""));
+    unsigned m = 0u;
+    bool all = t.Length() == 0, c = false;
+    const TCHAR* p = t.data();
+    while (*p)
+    {
+        while (*p == _T(' ') || *p == _T(',')) p++;
+        if (!*p) break;
+        if (_tcsnicmp(p, _T("all"), 3) == 0) { all = true; p += 3; continue; }
+        if (_tcsnicmp(p, _T("cpu"), 3) == 0) { c = true; p += 3; continue; }
+        if (*p < _T('0') || *p > _T('9')) return false;
+        int v = 0;
+        while (*p >= _T('0') && *p <= _T('9')) v = v * 10 + (*p++ - _T('0'));
+        if (v > 31) return false;
+        m |= 1u << v;
+    }
+    if (!all && m == 0u) return false;
+    mask = all ? 0u : m;
+    cpu = c;
+    return true;
+}
+
+static bool gDevCpu = false;      // the CPU joins the GPUs (work queue)
+
+static unsigned GrDevMask()
+{
+    if (!gDevMaskRead)
+    {
+        gDevMaskRead = true;
+        TCHAR buf[128] = { 0 };
+        GetPrivateProfileString(_T("GPUs"), _T("use"), _T("all"), buf, 128, GrIniPath().data());
+        unsigned m = 0u;
+        bool c = false;
+        if (GrParseDevices(buf, m, c)) { gDevMask = m; gDevCpu = c; }
+    }
+    return gDevMask;
+}
+
+static TSTR GrDevText(unsigned m, bool cpu)
+{
+    TSTR v;
+    if (m == 0u) v = _T("all");
+    else for (int d = 0; d < 32; d++) if ((m >> d) & 1u)
+    {
+        TSTR one; one.printf(_T("%s%d"), v.Length() ? _T(",") : _T(""), d); v += one;
+    }
+    if (cpu) v += _T(",cpu");
+    return v;
+}
+
+static void GrSetDevMask(unsigned m, bool cpu)
+{
+    gDevMask = m; gDevCpu = cpu; gDevMaskRead = true;
+    TSTR v = GrDevText(m, cpu);
+    WritePrivateProfileString(_T("GPUs"), _T("use"), v.data(), GrIniPath().data());
+}
 
 // The last render's results, shared by all renderer instances: Max may
 // render with a copy of the renderer (e.g. MAXScript render()), and the
@@ -299,6 +637,7 @@ public:
     int         lightSamples; // samples per area light
     int         lightPicks;   // many lights: lights shadow-tested per shading point (0 = all)
     BOOL        wavefront;    // GPU: wavefront mode (MAXScript option, not saved)
+    BOOL        workQueue;    // GPU through the plugin's work queue even alone (MAXScript option, not saved; for testing)
     BOOL        caustics;     // photon-mapped caustics from the lights through glass and mirrors
     int         causticPhotons; // photons sent per frame
     float       causticRadius;  // gather radius (0 = 2% of the size of the glass / mirror objects)
@@ -309,6 +648,18 @@ public:
     BOOL        texCompress;  // block-compress textures (else only when they wouldn't fit)
     BOOL        clayRender;   // every material plain grey (checking lighting and modelling)
     float       aoDistance;   // ambient occlusion element ray length (0 = 5% of the scene)
+    // Image (post effects on the finished image, all off by default; denoise.h)
+    float       bloom, bloomSize, glare, glareAngle, chromatic, distortion, grain;
+    int         glareSpikes;
+    BOOL        filmic;
+    // Realism (all off by default): GI bounces with Russian roulette up to
+    // giMaxBounces; aerial perspective distance; scattering medium.
+    int         giMaxBounces;
+    float       aerialDist, mediumDensity, mediumAlbedo, mediumG, mediumMaxDist;
+    BOOL        lowNoise;         // low-discrepancy samples
+    BOOL        clampBounce;      // firefly clamp on bounce light only
+    float       cloudCover, cloudBase, cloudTop, cloudSize, cloudDensity;   // metres; density 1 = normal
+    int         cloudSeed;
     int         bladeCount;   // depth of field: aperture blades (0 = round)
     float       exposureEV;   // exposure in stops (+ = brighter)
     BOOL        denoise;      // filter the finished image
@@ -342,13 +693,19 @@ public:
     void ResetParams()
     {
         forceCPU = FALSE; aaGrid = 2; maxDepth = 6;
-        giEnabled = FALSE; giBounces = 2; giPaths = 4; lightSamples = 4; lightPicks = 8; wavefront = FALSE; caustics = FALSE; causticPhotons = 1000000; causticRadius = 0.0f; skyMult = 1.0f;
+        giEnabled = FALSE; giBounces = 2; giPaths = 4; lightSamples = 4; lightPicks = 8; wavefront = FALSE; workQueue = FALSE; caustics = FALSE; causticPhotons = 1000000; causticRadius = 0.0f; skyMult = 1.0f;
         noiseThresh = 0.02f; timeLimit = 0.0f;
         texLimit = 0; texCompress = FALSE; bucketsAlways = FALSE; exposureEV = 0.0f;
         clayRender = FALSE; aoDistance = 0.0f; bladeCount = 0;
         denoise = TRUE; denoiseAmt = 1.0f;
         dofEnabled = FALSE; fStop = 2.8f; checkOnly = false;
         motionBlur = FALSE; shutter = 0.5f;
+        bloom = 0.0f; bloomSize = 1.0f; glare = 0.0f; glareSpikes = 6; glareAngle = 0.0f;
+        chromatic = 0.0f; distortion = 0.0f; grain = 0.0f; filmic = FALSE;
+        giMaxBounces = 0; aerialDist = 0.0f; mediumDensity = 0.0f; mediumAlbedo = 0.9f;
+        mediumG = 0.6f; mediumMaxDist = 0.0f;
+        lowNoise = FALSE; clampBounce = FALSE;
+        cloudCover = 0.0f; cloudBase = 1200.0f; cloudTop = 3000.0f; cloudSize = 1500.0f; cloudDensity = 1.0f; cloudSeed = 1;
     }
 
     // Draft / Preview / Final buttons.
@@ -377,8 +734,16 @@ public:
         r->lightSamples = lightSamples;
         r->lightPicks = lightPicks;
         r->wavefront = wavefront;
+        r->workQueue = workQueue;
         r->caustics = caustics; r->causticPhotons = causticPhotons; r->causticRadius = causticRadius;
         r->skyMult = skyMult;
+        r->bloom = bloom; r->bloomSize = bloomSize; r->glare = glare; r->glareSpikes = glareSpikes;
+        r->glareAngle = glareAngle; r->chromatic = chromatic; r->distortion = distortion;
+        r->grain = grain; r->filmic = filmic;
+        r->giMaxBounces = giMaxBounces; r->aerialDist = aerialDist; r->mediumDensity = mediumDensity;
+        r->mediumAlbedo = mediumAlbedo; r->mediumG = mediumG; r->mediumMaxDist = mediumMaxDist;
+        r->lowNoise = lowNoise; r->clampBounce = clampBounce; r->cloudCover = cloudCover; r->cloudBase = cloudBase;
+        r->cloudTop = cloudTop; r->cloudSize = cloudSize; r->cloudDensity = cloudDensity; r->cloudSeed = cloudSeed;
         r->noiseThresh = noiseThresh;
         r->timeLimit = timeLimit;
         r->texLimit = texLimit;
@@ -416,6 +781,7 @@ public:
     GPURenderer* rend;
     IRendParams* ir;
     HWND         hPanel;
+    HWND         hRealism;      // second rollup: the realism options
 
     GPURenderParamDlg(GPURenderer* r, IRendParams* i, BOOL prog);
     ~GPURenderParamDlg();
@@ -423,6 +789,8 @@ public:
     void DeleteThis() { delete this; }
     void UpdateInfo();
     void LoadControls(BOOL prog);
+    void LoadRealism(BOOL prog);
+    void RealismChanged(int id, ISpinnerControl* spin);     // spin NULL: a check box
     void CheckScene();
 
     void SetupSpinner(int spinID, int editID, int lo, int hi, int value, BOOL readOnly)
@@ -459,6 +827,41 @@ static INT_PTR CALLBACK PanelDlgProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM 
         SetWindowLongPtr(hWnd, GWLP_USERDATA, lParam);
         return TRUE;
     case WM_COMMAND:
+        if (dlg && LOWORD(wParam) == IDC_GPUS && HIWORD(wParam) == BN_CLICKED)
+        {
+            // Which GPUs render (per machine, as GPURender.setDevices): a
+            // menu with a tick per GPU, and the CPU joining them.
+            int n = gGpu.DeviceCount();
+            if (n > 31) n = 31;
+            unsigned full = n > 0 ? ((1u << n) - 1u) : 0u;
+            unsigned m = GrDevMask();
+            if (m == 0u) m = full;
+            HMENU menu = CreatePopupMenu();
+            for (int d = 0; d < n; d++)
+                AppendMenu(menu, MF_STRING | (((m >> d) & 1u) ? MF_CHECKED : 0), 1 + d, gGpu.MenuName(d).data());
+            if (n == 0) AppendMenu(menu, MF_STRING | MF_GRAYED, 100, _T("No GPU found - rendering on the CPU"));
+            AppendMenu(menu, MF_SEPARATOR, 0, NULL);
+            AppendMenu(menu, MF_STRING | (gDevCpu ? MF_CHECKED : 0) | (n == 0 ? MF_GRAYED : 0), 50,
+                       _T("CPU joins the GPUs (work queue)"));
+            AppendMenu(menu, MF_STRING | (n == 0 ? MF_GRAYED : 0), 51, _T("All GPUs"));
+            RECT rc;
+            GetWindowRect(GetDlgItem(hWnd, IDC_GPUS), &rc);
+            int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_TOPALIGN, rc.right, rc.bottom, 0, hWnd, NULL);
+            DestroyMenu(menu);
+            bool cpu = gDevCpu;
+            if (cmd >= 1 && cmd <= n)
+            {
+                unsigned nm = m ^ (1u << (cmd - 1));
+                if (nm != 0u) m = nm;              // keep at least one GPU
+            }
+            else if (cmd == 50) cpu = !cpu;
+            else if (cmd == 51) m = full;
+            if (cmd > 0 && n > 0)
+            {
+                GrSetDevMask(m == full ? 0u : m, cpu);
+                dlg->UpdateInfo();
+            }
+        }
         if (dlg && LOWORD(wParam) == IDC_FORCE_CPU && HIWORD(wParam) == BN_CLICKED)
             dlg->rend->forceCPU = IsDlgButtonChecked(hWnd, IDC_FORCE_CPU) == BST_CHECKED;
         if (dlg && LOWORD(wParam) == IDC_GI && HIWORD(wParam) == BN_CLICKED)
@@ -520,12 +923,38 @@ static INT_PTR CALLBACK PanelDlgProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM 
     }
 }
 
+static INT_PTR CALLBACK RealismDlgProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    GPURenderParamDlg* dlg = reinterpret_cast<GPURenderParamDlg*>(GetWindowLongPtr(hWnd, GWLP_USERDATA));
+    switch (msg)
+    {
+    case WM_INITDIALOG:
+        SetWindowLongPtr(hWnd, GWLP_USERDATA, lParam);
+        return TRUE;
+    case WM_COMMAND:
+        if (dlg && HIWORD(wParam) == BN_CLICKED) dlg->RealismChanged(LOWORD(wParam), NULL);
+        return TRUE;
+    case CC_SPINNER_CHANGE:
+        if (dlg) dlg->RealismChanged(LOWORD(wParam), reinterpret_cast<ISpinnerControl*>(lParam));
+        return TRUE;
+    case WM_LBUTTONDOWN:
+    case WM_MOUSEMOVE:
+    case WM_LBUTTONUP:
+        if (dlg) dlg->ir->RollupMouseMessage(hWnd, msg, wParam, lParam);
+        return TRUE;
+    default:
+        return FALSE;
+    }
+}
+
 GPURenderParamDlg::GPURenderParamDlg(GPURenderer* r, IRendParams* i, BOOL prog)
-    : rend(r), ir(i), hPanel(NULL)
+    : rend(r), ir(i), hPanel(NULL), hRealism(NULL)
 {
     hPanel = ir->AddRollupPage(hInstance, MAKEINTRESOURCE(IDD_GPURENDER_PANEL),
                                PanelDlgProc, GetString(IDS_PANEL_TITLE),
                                reinterpret_cast<LPARAM>(this));
+    hRealism = ir->AddRollupPage(hInstance, MAKEINTRESOURCE(IDD_REALISM_PANEL), RealismDlgProc,
+                                 _T("GPU Render: Realism"), reinterpret_cast<LPARAM>(this), APPENDROLL_CLOSED);
     rend->activeDlg = this;
     LoadControls(prog);
     UpdateInfo();
@@ -534,6 +963,7 @@ GPURenderParamDlg::GPURenderParamDlg(GPURenderer* r, IRendParams* i, BOOL prog)
 // Shows the renderer's settings in the panel (also after a preset).
 void GPURenderParamDlg::LoadControls(BOOL prog)
 {
+    LoadRealism(prog);
     if (hPanel)
     {
         CheckDlgButton(hPanel, IDC_FORCE_CPU, rend->forceCPU ? BST_CHECKED : BST_UNCHECKED);
@@ -623,13 +1053,15 @@ GPURenderParamDlg::~GPURenderParamDlg()
         rend->activeDlg = NULL;
     if (hPanel)
         ir->DeleteRollupPage(hPanel);
+    if (hRealism)
+        ir->DeleteRollupPage(hRealism);
 }
 
 void GPURenderParamDlg::UpdateInfo()
 {
     if (!hPanel)
         return;
-    SetDlgItemText(hPanel, IDC_DEVICE, gGpu.Status().data());
+    SetDlgItemText(hPanel, IDC_DEVICE, gGpu.Describe(GrDevMask()).data());
 
     const ExportStats& st = gLast.stats;
     TSTR s;
@@ -979,6 +1411,121 @@ static int __cdecl GpuProgress(void* user, const float* rgba, const unsigned cha
     return static_cast<BitmapMonitor*>(user)->Update(rgba, rowDone, rowsDone) ? 1 : 0;
 }
 
+//---------------------------------------------------------------------
+// The work queue: several back ends (the CUDA DLL's GPUs, the CPU) render
+// one image at the same time, each taking the next rows when it is free,
+// so faster ones take more: the GPUs a band at a time, the CPU (much slower)
+// a row per thread, so it never holds up the end with a band of its own. Each writes only its own rows of
+// the shared image and render elements. Their progress callbacks run on
+// their own threads and only record; this (Max's) thread shows the image.
+//---------------------------------------------------------------------
+struct GrQueue;
+
+struct GrQueueGpu                         // one back end's share (its GPUs)
+{
+    GrQueue* q;
+    int backend;
+    unsigned localMask;                   // its GPUs, in its own numbering
+    TSTR names;                           // "GPUs 0, 1" (plugin numbering), for the log
+    std::vector<unsigned char> ver;       // per row: version (as rowDone)
+    int rows;                             // progress, rows' worth
+    volatile LONG bands;
+    int result;
+    TSTR error;
+    GrcRenderStats stats;
+};
+
+struct GrQueue
+{
+    volatile LONG next, abort;            // next: the first row not handed out
+    volatile LONG rowsCpu;                // rows the CPU took
+    int bandRows, height;
+    CRITICAL_SECTION lock;
+    GrQueueGpu gpu[8];
+    int nGpu;
+    std::vector<unsigned char> cpuVer;    // per row: done by the CPU
+    int cpuRows;
+    const RtScene* scene;
+    int width, aa;
+    float noise;
+    int cpuThreads;
+    GrcOptions opt;
+    float* rgba;
+    float* aov;
+    CpuRenderResult cpuResult;
+
+    bool Take(int rows, int* y0, int* y1)
+    {
+        if (abort) return false;
+        LONG first = InterlockedExchangeAdd(&next, rows);
+        if (first >= height) return false;
+        *y0 = (int)first;
+        *y1 = *y0 + rows < height ? *y0 + rows : height;
+        return true;
+    }
+};
+
+static int __cdecl GrQueueNextGpu(void* user, int* y0, int* y1)
+{
+    GrQueueGpu* g = static_cast<GrQueueGpu*>(user);
+    if (!g->q->Take(g->q->bandRows, y0, y1)) return 0;
+    InterlockedIncrement(&g->bands);
+    return 1;
+}
+
+static int __cdecl GrQueueNextCpu(void* user, int* y0, int* y1)
+{
+    GrQueue* q = static_cast<GrQueue*>(user);
+    if (!q->Take(1, y0, y1)) return 0;
+    InterlockedIncrement(&q->rowsCpu);
+    return 1;
+}
+
+static int __cdecl GrQueueGpuProgress(void* user, const float*, const unsigned char* rowDone, int rowsDone)
+{
+    GrQueueGpu* g = static_cast<GrQueueGpu*>(user);
+    EnterCriticalSection(&g->q->lock);
+    memcpy(&g->ver[0], rowDone, g->q->height);
+    g->rows = rowsDone;
+    LeaveCriticalSection(&g->q->lock);
+    return g->q->abort ? 0 : 1;
+}
+
+class GrQueueCpuMonitor : public CpuRenderMonitor
+{
+public:
+    GrQueue* q;
+    bool Update(const float*, const unsigned char* rowDone, int rowsDone)
+    {
+        EnterCriticalSection(&q->lock);
+        memcpy(&q->cpuVer[0], rowDone, q->height);
+        q->cpuRows = rowsDone;
+        LeaveCriticalSection(&q->lock);
+        return q->abort == 0;
+    }
+};
+
+static unsigned __stdcall GrQueueGpuThread(void* arg)
+{
+    GrQueueGpu* g = static_cast<GrQueueGpu*>(arg);
+    GrQueue* q = g->q;
+    GrcOptions o = q->opt;
+    o.nextBand = GrQueueNextGpu;
+    o.bandUser = g;
+    g->result = gGpu.RenderOn(g->backend, g->localMask, *q->scene, q->width, q->height, q->aa, q->noise, o, q->rgba,
+                              GrQueueGpuProgress, g, g->error, g->stats);
+    return 0;
+}
+
+static unsigned __stdcall GrQueueCpuThread(void* arg)
+{
+    GrQueue* q = static_cast<GrQueue*>(arg);
+    GrQueueCpuMonitor m;
+    m.q = q;
+    q->cpuResult = CpuRender(*q->scene, q->width, q->height, q->aa, q->rgba, &m, q->aov, GrQueueNextCpu, q, q->cpuThreads);
+    return 0;
+}
+
 // True if any material has blurry reflection or refraction (PBR).
 static bool SceneHasGlossy(const RtSceneData& d)
 {
@@ -989,6 +1536,61 @@ static bool SceneHasGlossy(const RtSceneData& d)
             return true;
     }
     return false;
+}
+
+// Max's G-buffer channels on the output image (Object ID, Material ID, Z,
+// coverage), for render effects that pick by them - e.g. Lens Effects Glow
+// on an Object ID. Made when an active effect asks for them (or Max made
+// them already), filled from the element pass (the centre sample of each
+// pixel, as Scanline's).
+static void WriteGBuffer(Bitmap* bm, const RtScene& scene, const RtSceneData& data,
+                         int width, int height, int aa, int outX, int outY, TimeValue t)
+{
+    const ULONG ours = BMM_CHAN_Z | BMM_CHAN_MTL_ID | BMM_CHAN_NODE_ID | BMM_CHAN_COVERAGE;
+    Interface* ip = GetCOREInterface();
+    ULONG need = bm->ChannelsPresent() & ours;
+    for (int i = 0; i < ip->NumEffects(); i++)
+    {
+        Effect* e = ip->GetEffect(i);
+        if (e && e->Active(t)) need |= e->GBufferChannelsRequired(t) & ours;
+    }
+    if (!need) return;
+    if ((bm->ChannelsPresent() & need) != need) bm->CreateChannels(need);
+    ULONG type = 0;
+    float* zb = (need & BMM_CHAN_Z) ? (float*)bm->GetChannel(BMM_CHAN_Z, type) : NULL;
+    UBYTE* mb = (need & BMM_CHAN_MTL_ID) ? (UBYTE*)bm->GetChannel(BMM_CHAN_MTL_ID, type) : NULL;
+    WORD* nb = (need & BMM_CHAN_NODE_ID) ? (WORD*)bm->GetChannel(BMM_CHAN_NODE_ID, type) : NULL;
+    UBYTE* cb = (need & BMM_CHAN_COVERAGE) ? (UBYTE*)bm->GetChannel(BMM_CHAN_COVERAGE, type) : NULL;
+    if (!zb && !mb && !nb && !cb)
+    {
+        GrLog(_T("G-buffer: Max gave no channels to fill (effects by Object ID / Material ID will not work)"));
+        return;
+    }
+    DWORD t0 = GetTickCount();
+    // The pass also traces aa x aa rays a pixel for coverage: only when asked
+    // for (on 2 CPU cores a 4096 x 4096 frame would otherwise take minutes).
+    ElementPass ep;
+    ComputeElementPass(scene, width, height, cb ? aa : 1, ep);
+    const int bw = bm->Width(), bh = bm->Height();
+    for (int y = 0; y < height; y++)
+    {
+        int Y = outY + y;
+        if (Y < 0 || Y >= bh) continue;
+        for (int x = 0; x < width; x++)
+        {
+            int X = outX + x;
+            if (X < 0 || X >= bw) continue;
+            size_t p = (size_t)y * width + x, q = (size_t)Y * bw + X;
+            int tag = ep.tag[p], mtl = ep.mtl[p];
+            if (zb) zb[q] = ep.z[p] >= 0.0f ? -ep.z[p] : -1.0e30f;         // camera space: -Z in front
+            if (nb) nb[q] = (WORD)(tag >= 0 && tag < (int)data.tagGbuf.size() ? data.tagGbuf[tag] : 0);
+            if (mb) mb[q] = (UBYTE)(mtl >= 0 && mtl < (int)data.matGbuf.size() ? data.matGbuf[mtl] : 0);
+            if (cb) cb[q] = (UBYTE)(ep.cover[p] * 255.0f + 0.5f);
+        }
+    }
+    GrLog(_T("G-buffer for render effects:%s%s%s%s filled in %.2fs"), nb ? _T(" Object ID") : _T(""),
+          mb ? _T(" Material ID") : _T(""), zb ? _T(" Z") : _T(""), cb ? _T(" coverage") : _T(""),
+          (GetTickCount() - t0) / 1000.0f);
 }
 
 // Fills Max's render element images from the render.
@@ -1321,7 +1923,7 @@ int GPURenderer::Render(TimeValue t, Bitmap* tobm, FrameRendParams& frp, HWND hw
     // the scene to fit on the smallest GPU.
     {
         size_t texBudget = 0;
-        size_t gpuMem = (!forceCPU && gGpu.Available()) ? gGpu.MinMemory() : 0;
+        size_t gpuMem = (!forceCPU && gGpu.Available()) ? gGpu.MinMemory(GrDevMask()) : 0;
         if (gpuMem > 0)
         {
             const double MB = 1024.0 * 1024.0;
@@ -1425,7 +2027,7 @@ int GPURenderer::Render(TimeValue t, Bitmap* tobm, FrameRendParams& frp, HWND hw
                       lastStats.instances, lastStats.meshes);
             checkReport += in;
         }
-        size_t gpuMem = gGpu.Available() ? gGpu.MinMemory() : 0;
+        size_t gpuMem = gGpu.Available() ? gGpu.MinMemory(GrDevMask()) : 0;
         if (gpuMem > 0)
         {
             TSTR g;
@@ -1472,6 +2074,42 @@ int GPURenderer::Render(TimeValue t, Bitmap* tobm, FrameRendParams& frp, HWND hw
             GrLog(_T("Ambient occlusion element: rays %.1f units long%s"), data.aoDist,
                   aoDistance > 0.0f ? _T("") : _T(" (5% of the scene)"));
         }
+    // Realism options (see the option table).
+    data.sampler = lowNoise ? 1 : 0;
+    if (lowNoise) GrLog(_T("Low-noise sampling on"));
+    data.cloudCover = 0.0f;
+    if (cloudCover > 0.0f && cloudTop > cloudBase + 1.0f)
+    {
+        data.cloudCover = cloudCover > 1.0f ? 1.0f : cloudCover;
+        data.cloudBase = cloudBase; data.cloudTop = cloudTop;
+        data.cloudSize = cloudSize > 10.0f ? cloudSize : 10.0f;
+        data.cloudDensity = 0.02f * cloudDensity;
+        data.cloudMetres = (float)GetMasterScale(UNITS_METERS);
+        data.cloudOffset = rtV(cloudSeed * 5123.7f, cloudSeed * 2971.3f, 0.0f);
+        // The sun: the brightest directional light.
+        data.cloudSunCol = data.cloudSunDir = rtV(0.0f, 0.0f, 0.0f);
+        for (size_t i = 0; i < data.lights.size(); i++)
+            if (data.lights[i].type == RT_LIGHT_DIRECT && rtMax3(data.lights[i].color) > rtMax3(data.cloudSunCol))
+            {
+                data.cloudSunCol = data.lights[i].color;
+                data.cloudSunDir = -data.lights[i].dir;
+            }
+        GrLog(_T("Clouds: %.0f%% cover, %.0f to %.0f m (1 unit = %.4g m), sun %s"), data.cloudCover * 100.0f, cloudBase, cloudTop,
+              data.cloudMetres, rtMax3(data.cloudSunCol) > 0.0f ? _T("from the brightest directional light") : _T("not found: lit by the sky only"));
+    }
+    data.giMaxBounces = (giEnabled && giMaxBounces > data.giBounces) ? (giMaxBounces > 32 ? 32 : giMaxBounces) : 0;
+    data.aerialDist = aerialDist > 0.0f ? aerialDist : 0.0f;
+    data.mediumDensity = (giEnabled && mediumDensity > 0.0f) ? mediumDensity : 0.0f;
+    data.mediumAlbedo = rtV(mediumAlbedo, mediumAlbedo, mediumAlbedo);
+    data.mediumG = mediumG < -0.95f ? -0.95f : (mediumG > 0.95f ? 0.95f : mediumG);
+    data.mediumMaxDist = mediumMaxDist > 0.0f ? mediumMaxDist : 0.0f;   // 0: rays to the sky stay clear (interiors)
+    if (data.giMaxBounces > 0)
+        GrLog(_T("GI: Russian roulette from bounce %d up to %d"), data.giBounces, data.giMaxBounces);
+    if (aerialDist > 0.0f) GrLog(_T("Aerial perspective: 63%% faded at %.1f units"), aerialDist);
+    if (mediumDensity > 0.0f)
+        GrLog(giEnabled ? _T("Scattering medium: density %.4g per unit, albedo %.2f, g %.2f, reaches %.1f units")
+                        : _T("Scattering medium: needs GI on (ignored) %.4g %.2f %.2f %.1f"),
+              mediumDensity, mediumAlbedo, data.mediumG, data.mediumMaxDist);
     bool multiPath = giEnabled || glossy || data.motionBlur || data.aoDist > 0.0f;
     data.pathsPerSample = multiPath ? (giPaths < 1 ? 1 : giPaths) : 1;
     data.lightSamples = lightSamples < 1 ? 1 : lightSamples;
@@ -1496,7 +2134,14 @@ int GPURenderer::Render(TimeValue t, Bitmap* tobm, FrameRendParams& frp, HWND hw
         }
         level *= rtMax3(data.exposure);
         data.sampleClamp = multiPath ? 10.0f * rtMaxf(1.0f, level) : 0.0f;
-        if (multiPath && level > 1.0f) GrLog(_T("Firefly clamp: %.0f (scene light level %.1f)"), data.sampleClamp, level);
+        data.indirectClamp = 0.0f;
+        if (clampBounce && multiPath)
+        {
+            data.indirectClamp = data.sampleClamp;
+            data.sampleClamp = 0.0f;
+            GrLog(_T("Firefly clamp on bounce light only: %.0f"), data.indirectClamp);
+        }
+        else if (multiPath && level > 1.0f) GrLog(_T("Firefly clamp: %.0f (scene light level %.1f)"), data.sampleClamp, level);
     }
     if (glossy && !giEnabled)
         GrLog(_T("Glossy materials: %d paths per sample with GI off"), data.pathsPerSample);
@@ -1535,6 +2180,17 @@ int GPURenderer::Render(TimeValue t, Bitmap* tobm, FrameRendParams& frp, HWND hw
             GrLog(_T("Caustics: none (%s)"), sent > 0 ? _T("no photon got through the glass / mirrors") : _T("no glass or mirror objects, or no lights"));
     }
     RtScene scene = data.View();
+    if (gSaveScenePath.Length() > 0)
+    {
+        GrsSettings gs;
+        gs.width = width; gs.height = height; gs.aa = aa; gs.noise = noiseThresh;
+        gs.bucketMode = bucketsAlways ? 1 : 0; gs.bucketRows = 0; gs.wavefront = wavefront ? 1 : 0;
+        gs.timeLimit = timeLimit;
+        const char* e = grsSave(GrNarrow(gSaveScenePath.data()).c_str(), scene, gs);
+        if (e) GrLog(_T("Scene file %s: %hs"), gSaveScenePath.data(), e);
+        else   GrLog(_T("Scene file %s written (%d x %d, AA %d)"), gSaveScenePath.data(), width, height, aa);
+        gSaveScenePath = _T("");
+    }
     BitmapMonitor mon(tobm, prog, width, height, outX, outY);
     // Max's exposure control (Rendering > Environment > Exposure Control).
     ToneOperator* tone = RP.pToneOp;
@@ -1556,7 +2212,142 @@ int GPURenderer::Render(TimeValue t, Bitmap* tobm, FrameRendParams& frp, HWND hw
     bool aborted = false;
     bool done = false;
     double pathsTaken = 0.0;
-    if (!forceCPU && gGpu.Available())
+    const unsigned devMask = GrDevMask();
+    std::vector<int> beUsed;
+    std::vector<unsigned> beMask;
+    const int nBe = (!forceCPU && gGpu.Available()) ? gGpu.Split(devMask, beUsed, beMask) : 0;
+    // The queue: GPUs on several back ends, the CPU joining, or asked for.
+    const bool useQueue = nBe > 0 && (nBe > 1 || gDevCpu || workQueue);
+    if (useQueue)
+    {
+        if (prog)
+            prog->SetTitle(gDevCpu ? _T("GPU Render: tracing on GPU and CPU") : _T("GPU Render: tracing on GPU"));
+        GrQueue q;
+        q.next = 0; q.abort = 0; q.rowsCpu = 0;
+        // About 16 bands, so the back ends finish close together; at most
+        // about a million pixels each (GPU memory), at least 16 rows.
+        int br = (height + 15) / 16;
+        int maxBr = 1024 * 1024 / (width > 0 ? width : 1);
+        if (br > maxBr) br = maxBr;
+        if (br < 16) br = 16;
+        q.bandRows = br; q.height = height;
+        InitializeCriticalSection(&q.lock);
+        q.cpuVer.assign(height, 0);
+        q.cpuRows = 0;
+        q.scene = &scene; q.width = width; q.aa = aa; q.noise = noiseThresh;
+        memset(&q.opt, 0, sizeof(q.opt));
+        q.opt.aov = needAov ? &aov[0] : NULL;
+        q.opt.timeLimit = timeLimit;
+        q.opt.wavefront = wavefront ? 1 : 0;
+        q.opt.bucketRows = br;
+        q.rgba = &rgba[0];
+        q.aov = needAov ? &aov[0] : NULL;
+        q.cpuResult.aborted = false; q.cpuResult.crashed = false; q.cpuResult.threads = 0;
+        q.nGpu = nBe < 8 ? nBe : 8;
+        int gpusUsed = 0;
+        for (int k = 0; k < q.nGpu; k++)
+        {
+            GrQueueGpu& g = q.gpu[k];
+            g.q = &q; g.backend = beUsed[k]; g.localMask = beMask[k];
+            g.ver.assign(height, 0); g.rows = 0; g.bands = 0; g.result = GRC_ERROR;
+            memset(&g.stats, 0, sizeof(g.stats));
+            unsigned gm = 0u;
+            for (int d = 0; d < gGpu.DeviceCount(); d++)
+            {
+                if (!GpuBridge::Selected(devMask, d)) continue;
+                std::vector<int> b1; std::vector<unsigned> m1;
+                gGpu.Split(1u << d, b1, m1);
+                if (!b1.empty() && b1[0] == g.backend) { gm |= 1u << d; gpusUsed++; }
+            }
+            g.names = gGpu.Describe(gm);
+        }
+        // Each GPU needs a host thread to feed it: the CPU renders on the
+        // cores left over, and stays out when there are none.
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        q.cpuThreads = (int)si.dwNumberOfProcessors - gpusUsed;
+        const bool cpuJoins = gDevCpu && q.cpuThreads >= 1;
+        if (gDevCpu && !cpuJoins)
+            GrLog(_T("Work queue: CPU not used - its %d cores are all needed to drive %d GPUs"),
+                  (int)si.dwNumberOfProcessors, gpusUsed);
+        HANDLE th[9];
+        int nth = 0;
+        for (int k = 0; k < q.nGpu; k++)
+        {
+            th[nth] = (HANDLE)_beginthreadex(NULL, 0, GrQueueGpuThread, &q.gpu[k], 0, NULL);
+            if (th[nth]) nth++;
+        }
+        if (cpuJoins)
+        {
+            th[nth] = (HANDLE)_beginthreadex(NULL, 0, GrQueueCpuThread, &q, 0, NULL);
+            if (th[nth]) nth++;
+        }
+        std::vector<unsigned char> comb(height, 0);
+        for (;;)
+        {
+            DWORD w = nth > 0 ? WaitForMultipleObjects((DWORD)nth, th, TRUE, 100) : WAIT_OBJECT_0;
+            EnterCriticalSection(&q.lock);
+            int rows = q.cpuRows;
+            for (int y = 0; y < height; y++)
+            {
+                unsigned char v = q.cpuVer[y];
+                for (int k = 0; k < q.nGpu && !v; k++) v = q.gpu[k].ver[y];
+                comb[y] = v;
+            }
+            for (int k = 0; k < q.nGpu; k++) rows += q.gpu[k].rows;
+            LeaveCriticalSection(&q.lock);
+            if (!mon.Update(&rgba[0], &comb[0], rows < height ? rows : height))
+                InterlockedExchange(&q.abort, 1);
+            if (w != WAIT_TIMEOUT) break;
+        }
+        for (int i = 0; i < nth; i++) CloseHandle(th[i]);
+        DeleteCriticalSection(&q.lock);
+        const double perPixel = (double)rtSamplesPerPixel(scene, aa);
+        pathsTaken = (double)q.cpuRows * width * perPixel;
+        int failed = -1;
+        bool gpuAborted = false, timedOut = false;
+        for (int k = 0; k < q.nGpu; k++)
+        {
+            const GrQueueGpu& g = q.gpu[k];
+            pathsTaken += g.stats.samplesTaken;
+            GrLog(_T("Work queue: %s (%s) took %d bands of up to %d rows"), g.names.data(), gGpu.BackendLabel(g.backend),
+                  (int)g.bands, br);
+            if (g.result == GRC_ERROR && failed < 0) failed = k;
+            if (g.result == GRC_ABORTED) gpuAborted = true;
+            if (g.stats.timedOut) timedOut = true;
+        }
+        if (timedOut)
+            GrLog(_T("Work queue: the GPUs stopped at the time limit (%.0f s)"), timeLimit);
+        if (cpuJoins)
+            GrLog(_T("Work queue: the CPU took %d of %d rows (%d thread%s)"), (int)q.rowsCpu, height, q.cpuResult.threads,
+                  q.cpuResult.threads == 1 ? _T("") : _T("s"));
+        if (q.cpuResult.crashed)
+            lastError = _T("CPU part stopped: internal error in the tracer.");
+        if (failed >= 0 && !q.abort)
+        {
+            // Fall back to the CPU for the whole image, as without the queue.
+            lastError.printf(_T("GPU failed (%s), used CPU: "), gGpu.BackendLabel(q.gpu[failed].backend));
+            lastError += q.gpu[failed].error;
+            std::fill(rgba.begin(), rgba.end(), 0.0f);
+            std::fill(aov.begin(), aov.end(), 0.0f);
+            mon.Reset();
+        }
+        else
+        {
+            aborted = q.abort != 0 || gpuAborted || q.cpuResult.aborted;
+            lastDevice = gGpu.Describe(devMask);
+            if (cpuJoins)
+            {
+                TSTR c;
+                c.printf(_T(" + CPU (%d thread%s)"), q.cpuResult.threads, q.cpuResult.threads == 1 ? _T("") : _T("s"));
+                lastDevice += c;
+            }
+            if (wavefront) lastDevice += _T(" (wavefront)");
+            lastDevice += _T(", work queue");
+            done = true;
+        }
+    }
+    else if (nBe == 1)
     {
         if (prog)
             prog->SetTitle(_T("GPU Render: tracing on GPU"));
@@ -1569,7 +2360,7 @@ int GPURenderer::Render(TimeValue t, Bitmap* tobm, FrameRendParams& frp, HWND hw
         opt.aov = needAov ? &aov[0] : NULL;
         opt.timeLimit = timeLimit;
         opt.wavefront = wavefront ? 1 : 0;
-        int r = gGpu.Render(scene, width, height, aa, noiseThresh, opt, &rgba[0], GpuProgress, &mon, err, gs);
+        int r = gGpu.RenderOn(beUsed[0], beMask[0], scene, width, height, aa, noiseThresh, opt, &rgba[0], GpuProgress, &mon, err, gs);
         pathsTaken = gs.samplesTaken;
         if (gs.freeMB > 0.0)
         {
@@ -1588,7 +2379,7 @@ int GPURenderer::Render(TimeValue t, Bitmap* tobm, FrameRendParams& frp, HWND hw
         if (r == GRC_ERROR)
         {
             // Fall back to the CPU so the user still gets an image.
-            lastError = _T("GPU failed, used CPU: ");
+            lastError.printf(_T("GPU failed (%s), used CPU: "), gGpu.BackendLabel(beUsed[0]));
             lastError += err;
             std::fill(rgba.begin(), rgba.end(), 0.0f);
             std::fill(aov.begin(), aov.end(), 0.0f);
@@ -1597,7 +2388,7 @@ int GPURenderer::Render(TimeValue t, Bitmap* tobm, FrameRendParams& frp, HWND hw
         else
         {
             aborted = (r == GRC_ABORTED);
-            lastDevice = gGpu.Status();
+            lastDevice = gGpu.Describe(devMask);
             if (wavefront) lastDevice += _T(" (wavefront)");
             done = true;
         }
@@ -1684,6 +2475,24 @@ int GPURenderer::Render(TimeValue t, Bitmap* tobm, FrameRendParams& frp, HWND hw
         }
     }
 
+    // Image effects (bloom, glare, lens, grain, filmic curve) on the finished
+    // linear image, before Max's exposure control (filmic only without one).
+    if (whole && (bloom > 0.0f || glare > 0.0f || chromatic != 0.0f || distortion != 0.0f || grain > 0.0f || (filmic && !tone)))
+    {
+        DWORD tp = GetTickCount();
+        PostFxSettings pfx;
+        pfx.bloom = bloom; pfx.bloomSize = bloomSize; pfx.glare = glare; pfx.glareSpikes = glareSpikes;
+        pfx.glareAngle = glareAngle; pfx.chromatic = chromatic; pfx.distortion = distortion;
+        pfx.grain = grain; pfx.filmic = (filmic && !tone) ? 1 : 0; pfx.seed = (unsigned int)t * 2654435761U + 17u;
+        PostEffects(&rgba[0], width, height, pfx);
+        std::vector<unsigned char> all(height, 1);
+        mon.Reset();
+        mon.Update(&rgba[0], &all[0], height);
+        GrLog(_T("Image effects: bloom %.3f, glare %.3f (%d spikes), lens %.3f / %.3f, grain %.2f, filmic %s - %.2fs"),
+              bloom, glare, glareSpikes, chromatic, distortion, grain,
+              filmic ? (tone ? _T("off (exposure control in use)") : _T("on")) : _T("off"), (GetTickCount() - tp) / 1000.0f);
+    }
+
     // Exposure controls that measure the image do it now, on the finished
     // render; then the frame buffer is filled again with the final mapping.
     if (tone && whole)
@@ -1700,6 +2509,8 @@ int GPURenderer::Render(TimeValue t, Bitmap* tobm, FrameRendParams& frp, HWND hw
 
     if (!elems.empty() && whole)
         WriteElements(elems, scene, data, aov, rgba, width, height, aa, outX, outY, t);
+    if (whole)
+        WriteGBuffer(tobm, scene, data, width, height, aa, outX, outY, t);
 
     lastTraceMs = GetTickCount() - t1;
     if (pathsTaken > 0.0 && lastTraceMs > 0)
@@ -1769,6 +2580,9 @@ int GPURenderer::Render(TimeValue t, Bitmap* tobm, FrameRendParams& frp, HWND hw
 #define CHUNK_CAUSTICS  0x0280
 #define CHUNK_CPHOTONS  0x0290
 #define CHUNK_CRADIUS   0x02A0
+#define CHUNK_POSTFX    0x02B0      // image effects: 8 floats + 2 ints
+#define CHUNK_REALISM   0x02C0      // roulette, aerial, medium: 6 floats + 2 ints
+#define CHUNK_REALISM2  0x02D0      // sampling, clamp, clouds: 6 floats + 4 ints
 
 static void SaveInt(ISave* isave, USHORT id, int v)
 {
@@ -1790,6 +2604,30 @@ IOResult GPURenderer::Save(ISave* isave)
     SaveInt(isave, CHUNK_LPICKS, lightPicks);
     SaveInt(isave, CHUNK_CAUSTICS, caustics);
     SaveInt(isave, CHUNK_CPHOTONS, causticPhotons);
+    {
+        ULONG nb;
+        float pf[8] = { bloom, bloomSize, glare, glareAngle, chromatic, distortion, grain, 0.0f };
+        int pi[2] = { glareSpikes, filmic };
+        isave->BeginChunk(CHUNK_POSTFX);
+        isave->Write(pf, sizeof(pf), &nb);
+        isave->Write(pi, sizeof(pi), &nb);
+        isave->EndChunk();
+    }
+    {
+        ULONG nb;
+        float rf[6] = { aerialDist, mediumDensity, mediumAlbedo, mediumG, mediumMaxDist, 0.0f };
+        int ri[2] = { giMaxBounces, 0 };
+        isave->BeginChunk(CHUNK_REALISM);
+        isave->Write(rf, sizeof(rf), &nb);
+        isave->Write(ri, sizeof(ri), &nb);
+        isave->EndChunk();
+        float cf[6] = { cloudCover, cloudBase, cloudTop, cloudSize, cloudDensity, 0.0f };
+        int ci[4] = { lowNoise, clampBounce, cloudSeed, 0 };
+        isave->BeginChunk(CHUNK_REALISM2);
+        isave->Write(cf, sizeof(cf), &nb);
+        isave->Write(ci, sizeof(ci), &nb);
+        isave->EndChunk();
+    }
     {
         ULONG nb;
         isave->BeginChunk(CHUNK_CRADIUS);
@@ -1854,6 +2692,40 @@ IOResult GPURenderer::Load(ILoad* iload)
         case CHUNK_CAUSTICS:  if (iload->Read(&v, sizeof(v), &nb) == IO_OK) caustics = v; break;
         case CHUNK_CPHOTONS:  if (iload->Read(&v, sizeof(v), &nb) == IO_OK) causticPhotons = v; break;
         case CHUNK_CRADIUS:   iload->Read(&causticRadius, sizeof(causticRadius), &nb); break;
+        case CHUNK_POSTFX:
+        {
+            float pf[8];
+            int pi[2];
+            if (iload->Read(pf, sizeof(pf), &nb) == IO_OK && iload->Read(pi, sizeof(pi), &nb) == IO_OK)
+            {
+                bloom = pf[0]; bloomSize = pf[1]; glare = pf[2]; glareAngle = pf[3];
+                chromatic = pf[4]; distortion = pf[5]; grain = pf[6];
+                glareSpikes = pi[0]; filmic = pi[1];
+            }
+            break;
+        }
+        case CHUNK_REALISM2:
+        {
+            float cf[6];
+            int ci[4];
+            if (iload->Read(cf, sizeof(cf), &nb) == IO_OK && iload->Read(ci, sizeof(ci), &nb) == IO_OK)
+            {
+                cloudCover = cf[0]; cloudBase = cf[1]; cloudTop = cf[2]; cloudSize = cf[3]; cloudDensity = cf[4];
+                lowNoise = ci[0]; clampBounce = ci[1]; cloudSeed = ci[2];
+            }
+            break;
+        }
+        case CHUNK_REALISM:
+        {
+            float rf[6];
+            int ri[2];
+            if (iload->Read(rf, sizeof(rf), &nb) == IO_OK && iload->Read(ri, sizeof(ri), &nb) == IO_OK)
+            {
+                aerialDist = rf[0]; mediumDensity = rf[1]; mediumAlbedo = rf[2]; mediumG = rf[3];
+                mediumMaxDist = rf[4]; giMaxBounces = ri[0];
+            }
+            break;
+        }
         case CHUNK_SKY_MULT:  iload->Read(&skyMult, sizeof(skyMult), &nb); break;
         case CHUNK_NOISE:     iload->Read(&noiseThresh, sizeof(noiseThresh), &nb); break;
         case CHUNK_TLIMIT:    iload->Read(&timeLimit, sizeof(timeLimit), &nb); break;
@@ -2247,6 +3119,7 @@ static const GrOption kGrOptions[] =
     { _T("areaLightSamples"), &GPURenderer::lightSamples,  NULL, 1, 64 },
     { _T("manyLightPicks"),   &GPURenderer::lightPicks,    NULL, 0, 64 },
     { _T("wavefront"),        &GPURenderer::wavefront,     NULL, 0, 1 },
+    { _T("workQueue"),        &GPURenderer::workQueue,     NULL, 0, 1 },
     { _T("caustics"),         &GPURenderer::caustics,      NULL, 0, 1 },
     { _T("causticPhotons"),   &GPURenderer::causticPhotons, NULL, 10000, 50000000 },
     { _T("causticRadius"),    NULL, &GPURenderer::causticRadius, 0, 1000000 },
@@ -2269,6 +3142,29 @@ static const GrOption kGrOptions[] =
     { _T("shutter"),          NULL, &GPURenderer::shutter,       0.01f, 2 },
     { _T("clay"),             &GPURenderer::clayRender,    NULL, 0, 1 },
     { _T("aoDistance"),       NULL, &GPURenderer::aoDistance,    0, 1000000 },
+    { _T("bloom"),            NULL, &GPURenderer::bloom,         0, 0.5f },
+    { _T("bloomSize"),        NULL, &GPURenderer::bloomSize,     0.1f, 10 },
+    { _T("glare"),            NULL, &GPURenderer::glare,         0, 0.5f },
+    { _T("glareSpikes"),      &GPURenderer::glareSpikes,   NULL, 2, 16 },
+    { _T("glareAngle"),       NULL, &GPURenderer::glareAngle,    -180, 180 },
+    { _T("chromaticAberration"), NULL, &GPURenderer::chromatic,  -0.05f, 0.05f },
+    { _T("lensDistortion"),   NULL, &GPURenderer::distortion,    -0.5f, 0.5f },
+    { _T("filmGrain"),        NULL, &GPURenderer::grain,         0, 1 },
+    { _T("filmic"),           &GPURenderer::filmic,        NULL, 0, 1 },
+    { _T("giMaxBounces"),     &GPURenderer::giMaxBounces,  NULL, 0, 32 },
+    { _T("aerialDistance"),   NULL, &GPURenderer::aerialDist,    0, 10000000 },
+    { _T("mediumDensity"),    NULL, &GPURenderer::mediumDensity, 0, 10 },
+    { _T("mediumAlbedo"),     NULL, &GPURenderer::mediumAlbedo,  0, 1 },
+    { _T("mediumAnisotropy"), NULL, &GPURenderer::mediumG,       -0.95f, 0.95f },
+    { _T("mediumDistance"),   NULL, &GPURenderer::mediumMaxDist, 0, 10000000 },
+    { _T("lowNoiseSampling"), &GPURenderer::lowNoise,      NULL, 0, 1 },
+    { _T("clampBounceOnly"),  &GPURenderer::clampBounce,   NULL, 0, 1 },
+    { _T("cloudCover"),       NULL, &GPURenderer::cloudCover,    0, 1 },
+    { _T("cloudBase"),        NULL, &GPURenderer::cloudBase,     0, 20000 },
+    { _T("cloudTop"),         NULL, &GPURenderer::cloudTop,      10, 25000 },
+    { _T("cloudSize"),        NULL, &GPURenderer::cloudSize,     50, 50000 },
+    { _T("cloudDensity"),     NULL, &GPURenderer::cloudDensity,  0.01f, 10 },
+    { _T("cloudSeed"),        &GPURenderer::cloudSeed,     NULL, 0, 1000 },
 };
 
 static GPURenderer* CurrentGpuRenderer()
@@ -2284,18 +3180,103 @@ static const GrOption* FindOption(const TCHAR* name)
     return NULL;
 }
 
+// The realism rollup: each control edits the MAXScript option of that name;
+// the panel shows value x mul (percent, haze per 1000 units).
+struct GrRealismItem { int id, edit; const TCHAR* option; float mul, scale; };   // edit 0: check box
+static const GrRealismItem kRealism[] =
+{
+    { IDC_R_FILMIC, 0, _T("filmic"), 1.0f, 1.0f },
+    { IDC_R_BLOOM_SPIN, IDC_R_BLOOM_EDIT, _T("bloom"), 100.0f, 0.1f },
+    { IDC_R_BLSIZE_SPIN, IDC_R_BLSIZE_EDIT, _T("bloomSize"), 1.0f, 0.05f },
+    { IDC_R_GLARE_SPIN, IDC_R_GLARE_EDIT, _T("glare"), 100.0f, 0.1f },
+    { IDC_R_GLSPIKE_SPIN, IDC_R_GLSPIKE_EDIT, _T("glareSpikes"), 1.0f, 1.0f },
+    { IDC_R_GLANG_SPIN, IDC_R_GLANG_EDIT, _T("glareAngle"), 1.0f, 1.0f },
+    { IDC_R_GRAIN_SPIN, IDC_R_GRAIN_EDIT, _T("filmGrain"), 100.0f, 1.0f },
+    { IDC_R_CHROM_SPIN, IDC_R_CHROM_EDIT, _T("chromaticAberration"), 100.0f, 0.01f },
+    { IDC_R_DISTORT_SPIN, IDC_R_DISTORT_EDIT, _T("lensDistortion"), 100.0f, 0.1f },
+    { IDC_R_LDS, 0, _T("lowNoiseSampling"), 1.0f, 1.0f },
+    { IDC_R_CLAMPI, 0, _T("clampBounceOnly"), 1.0f, 1.0f },
+    { IDC_R_CAUST, 0, _T("caustics"), 1.0f, 1.0f },
+    { IDC_R_MAXB_SPIN, IDC_R_MAXB_EDIT, _T("giMaxBounces"), 1.0f, 1.0f },
+    { IDC_R_AERIAL_SPIN, IDC_R_AERIAL_EDIT, _T("aerialDistance"), 1.0f, 10.0f },
+    { IDC_R_HAZE_SPIN, IDC_R_HAZE_EDIT, _T("mediumDensity"), 1000.0f, 0.01f },
+    { IDC_R_HAZEALB_SPIN, IDC_R_HAZEALB_EDIT, _T("mediumAlbedo"), 1.0f, 0.01f },
+    { IDC_R_HAZEG_SPIN, IDC_R_HAZEG_EDIT, _T("mediumAnisotropy"), 1.0f, 0.01f },
+    { IDC_R_HAZED_SPIN, IDC_R_HAZED_EDIT, _T("mediumDistance"), 1.0f, 10.0f },
+    { IDC_R_CCOVER_SPIN, IDC_R_CCOVER_EDIT, _T("cloudCover"), 100.0f, 1.0f },
+    { IDC_R_CDENS_SPIN, IDC_R_CDENS_EDIT, _T("cloudDensity"), 1.0f, 0.05f },
+    { IDC_R_CBASE_SPIN, IDC_R_CBASE_EDIT, _T("cloudBase"), 1.0f, 10.0f },
+    { IDC_R_CTOP_SPIN, IDC_R_CTOP_EDIT, _T("cloudTop"), 1.0f, 10.0f },
+    { IDC_R_CSIZE_SPIN, IDC_R_CSIZE_EDIT, _T("cloudSize"), 1.0f, 10.0f },
+    { IDC_R_CSEED_SPIN, IDC_R_CSEED_EDIT, _T("cloudSeed"), 1.0f, 1.0f },
+};
+static const int kNumRealism = sizeof(kRealism) / sizeof(kRealism[0]);
+
+void GPURenderParamDlg::LoadRealism(BOOL prog)
+{
+    if (!hRealism) return;
+    for (int k = 0; k < kNumRealism; k++)
+    {
+        const GrRealismItem& it = kRealism[k];
+        const GrOption* o = FindOption(it.option);
+        if (!o) continue;
+        if (it.edit == 0)
+        {
+            CheckDlgButton(hRealism, it.id, rend->*(o->i) ? BST_CHECKED : BST_UNCHECKED);
+            if (prog) EnableWindow(GetDlgItem(hRealism, it.id), FALSE);
+            continue;
+        }
+        ISpinnerControl* spin = GetISpinner(GetDlgItem(hRealism, it.id));
+        if (!spin) continue;
+        spin->LinkToEdit(GetDlgItem(hRealism, it.edit), o->i ? EDITTYPE_INT : EDITTYPE_FLOAT);
+        if (o->i)
+        {
+            spin->SetLimits((int)o->lo, (int)o->hi, FALSE);
+            spin->SetValue(rend->*(o->i), FALSE);
+        }
+        else
+        {
+            spin->SetLimits(o->lo * it.mul, o->hi * it.mul, FALSE);
+            spin->SetScale(it.scale);
+            spin->SetValue(rend->*(o->f) * it.mul, FALSE);
+        }
+        if (prog) spin->Disable();
+        ReleaseISpinner(spin);
+    }
+}
+
+void GPURenderParamDlg::RealismChanged(int id, ISpinnerControl* spin)
+{
+    for (int k = 0; k < kNumRealism; k++)
+    {
+        const GrRealismItem& it = kRealism[k];
+        if (it.id != id || (it.edit == 0) != (spin == NULL)) continue;
+        const GrOption* o = FindOption(it.option);
+        if (!o) return;
+        if (!spin)     rend->*(o->i) = IsDlgButtonChecked(hRealism, id) == BST_CHECKED;
+        else if (o->i) rend->*(o->i) = spin->GetIVal();
+        else           rend->*(o->f) = spin->GetFVal() / it.mul;
+        return;
+    }
+}
+
 #define GPURENDER_FP_ID Interface_ID(0x6b2e41d7, 0x19a35c08)
 
 class GPURenderFP : public FPStaticInterface
 {
 public:
     DECLARE_DESCRIPTOR(GPURenderFP)
-    enum { fn_set, fn_get, fn_names, fn_fogmap };
+    enum { fn_set, fn_get, fn_names, fn_fogmap, fn_listdev, fn_setdev, fn_getdev, fn_savescene, fn_report };
     BEGIN_FUNCTION_MAP
         FN_2(fn_set, TYPE_BOOL, SetOption, TYPE_STRING, TYPE_FLOAT)
         FN_1(fn_get, TYPE_FLOAT, GetOption, TYPE_STRING)
         FN_0(fn_names, TYPE_TSTR_BV, OptionNames)
         FN_3(fn_fogmap, TYPE_BOOL, SetFogMap, TYPE_INT, TYPE_INT, TYPE_TEXMAP)
+        FN_0(fn_listdev, TYPE_TSTR_BV, ListDevices)
+        FN_1(fn_setdev, TYPE_BOOL, SetDevices, TYPE_STRING)
+        FN_0(fn_getdev, TYPE_TSTR_BV, GetDevices)
+        FN_1(fn_savescene, TYPE_BOOL, SaveScene, TYPE_STRING)
+        FN_0(fn_report, TYPE_TSTR_BV, DeviceReport)
     END_FUNCTION_MAP
 
     // Fog (Environment > Atmosphere, 1-based index): which 1 = colour map,
@@ -2311,6 +3292,64 @@ public:
         else if (which == 2) { f->SetOpacMap(map); f->SetUseOpac(map != NULL); }
         else return FALSE;
         return TRUE;
+    }
+
+    // GPUs (per machine, all renderer instances): listDevices() = a line per
+    // installed GPU; setDevices "all" | "0,2"; getDevices() = "all" or "0,2".
+    TSTR ListDevices() { return gGpu.List(GrDevMask()); }
+    BOOL SetDevices(TCHAR* text)
+    {
+        unsigned m = 0u;
+        bool c = false;
+        if (!GrParseDevices(text, m, c)) return FALSE;
+        int n = gGpu.DeviceCount();
+        if (m != 0u && (n <= 0 || (m & (n >= 32 ? 0xffffffffu : ((1u << n) - 1u))) != m)) return FALSE;   // only installed GPUs
+        GrSetDevMask(m, c);
+        return TRUE;
+    }
+    TSTR GetDevices() { return GrDevText(GrDevMask(), gDevCpu); }
+
+    BOOL SaveScene(TCHAR* path) { gSaveScenePath = path ? path : _T(""); return TRUE; }
+
+    // A report for bug reports: Windows, driver, GPUs and back ends, and a
+    // benchmark render of gpurender_bench.grs (next to the plugin) on each
+    // GPU. Also written to %TEMP%\gpurender_report.txt.
+    TSTR DeviceReport()
+    {
+        TSTR r, one;
+        OSVERSIONINFOEX os;
+        memset(&os, 0, sizeof(os));
+        os.dwOSVersionInfoSize = sizeof(os);
+        GetVersionEx((OSVERSIONINFO*)&os);
+        GrRealVersion(os);
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        int cuda = grsDriverCuda();
+        r = _T("GPU Render device report\n");
+        one.printf(_T("Windows %d.%d build %d %s, %d CPU cores\n"), (int)os.dwMajorVersion, (int)os.dwMinorVersion,
+                   (int)os.dwBuildNumber, os.szCSDVersion, (int)si.dwNumberOfProcessors);
+        r += one;
+        if (cuda) one.printf(_T("NVIDIA driver: supports CUDA %d.%d\n"), cuda / 1000, (cuda % 1000) / 10);
+        else one = _T("NVIDIA driver: none found\n");
+        r += one;
+        one.printf(_T("Interface version %d; GPUs used: %s\n\n"), GRC_API_VERSION, GrDevText(GrDevMask(), gDevCpu).data());
+        r += one;
+        r += gGpu.List(GrDevMask());
+        TSTR bench = GrPluginDir() + _T("gpurender_bench.grs");
+        GrsFile f;
+        const char* e = grsLoad(GrNarrow(bench.data()).c_str(), f);
+        if (e) one.printf(_T("\nBenchmark: %s: %hs\n"), bench.data(), e);
+        else one.printf(_T("\nBenchmark (gpurender_bench.grs, %d x %d, AA %d), each GPU alone:\n"),
+                        f.set.width, f.set.height, f.set.aa);
+        r += one;
+        for (int d = 0; !e && d < gGpu.DeviceCount(); d++)
+            r += gGpu.Bench(d, f);
+        TCHAR tmp[MAX_PATH];
+        GetTempPath(MAX_PATH, tmp);
+        TSTR out = TSTR(tmp) + _T("gpurender_report.txt");
+        FILE* fp = _tfopen(out.data(), _T("w"));
+        if (fp) { _fputts(r.data(), fp); fclose(fp); }
+        return r;
     }
 
     // False if GPU Render isn't the current renderer or the name is unknown.
@@ -2356,6 +3395,13 @@ static GPURenderFP gGPURenderFP(
         _T("index"), 0, TYPE_INT,
         _T("which"), 0, TYPE_INT,
         _T("map"), 0, TYPE_TEXMAP,
+    GPURenderFP::fn_listdev, _T("listDevices"), 0, TYPE_TSTR_BV, 0, 0,
+    GPURenderFP::fn_setdev, _T("setDevices"), 0, TYPE_BOOL, 0, 1,
+        _T("devices"), 0, TYPE_STRING,
+    GPURenderFP::fn_getdev, _T("getDevices"), 0, TYPE_TSTR_BV, 0, 0,
+    GPURenderFP::fn_savescene, _T("saveScene"), 0, TYPE_BOOL, 0, 1,
+        _T("file"), 0, TYPE_STRING,
+    GPURenderFP::fn_report, _T("deviceReport"), 0, TYPE_TSTR_BV, 0, 0,
     end);
 
 //---------------------------------------------------------------------

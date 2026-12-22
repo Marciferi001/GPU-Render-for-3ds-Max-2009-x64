@@ -23,6 +23,8 @@ struct Job
     volatile LONG rowsDone;
     volatile LONG abort;
     volatile LONG crashed;
+    CpuNextBandFn bandFn;         // the plugin's work queue, or NULL
+    void* bandUser;
 };
 
 void RenderRow(Job& job, int y)
@@ -56,6 +58,18 @@ unsigned __stdcall Worker(void* arg)
         for (;;)
         {
             if (job.abort) break;
+            if (job.bandFn)
+            {
+                int y0 = 0, y1 = 0;
+                if (!job.bandFn(job.bandUser, &y0, &y1)) break;
+                for (int y = y0 < 0 ? 0 : y0; y < y1 && y < job.height && !job.abort; y++)
+                {
+                    RenderRow(job, y);
+                    job.rowDone[y] = 1;
+                    InterlockedIncrement(&job.rowsDone);
+                }
+                continue;
+            }
             LONG y = InterlockedIncrement(&job.nextRow) - 1;
             if (y >= job.height) break;
             RenderRow(job, (int)y);
@@ -76,7 +90,8 @@ unsigned __stdcall Worker(void* arg)
 } // namespace
 
 CpuRenderResult CpuRender(const RtScene& scene, int width, int height, int aaGrid,
-                          float* rgba, CpuRenderMonitor* monitor, float* aov)
+                          float* rgba, CpuRenderMonitor* monitor, float* aov,
+                          CpuNextBandFn nextBand, void* bandUser, int maxThreads)
 {
     CpuRenderResult res;
     res.aborted = false;
@@ -96,10 +111,13 @@ CpuRenderResult CpuRender(const RtScene& scene, int width, int height, int aaGri
     job.rowsDone = 0;
     job.abort = 0;
     job.crashed = 0;
+    job.bandFn = nextBand;
+    job.bandUser = bandUser;
 
     SYSTEM_INFO si;
     GetSystemInfo(&si);
     int n = (int)si.dwNumberOfProcessors;
+    if (maxThreads > 0 && n > maxThreads) n = maxThreads;
     if (n < 1) n = 1;
     if (n > MAXIMUM_WAIT_OBJECTS) n = MAXIMUM_WAIT_OBJECTS;
     res.threads = n;

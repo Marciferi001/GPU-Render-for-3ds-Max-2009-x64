@@ -1324,6 +1324,13 @@ RtScene RtSceneData::View() const
     s.photonTable  = photonTable;
     s.photonRadius = photonRadius;
     s.frameSeed = frameSeed;
+    s.sunDisc = sunDisc; s.sunDiscDir = sunDiscDir; s.sunDiscCos = sunDiscCos;
+    s.giMaxBounces = giMaxBounces; s.aerialDist = aerialDist;
+    s.mediumDensity = mediumDensity; s.mediumAlbedo = mediumAlbedo; s.mediumG = mediumG; s.mediumMaxDist = mediumMaxDist;
+    s.indirectClamp = indirectClamp; s.sampler = sampler;
+    s.cloudCover = cloudCover; s.cloudBase = cloudBase; s.cloudTop = cloudTop; s.cloudSize = cloudSize;
+    s.cloudDensity = cloudDensity; s.cloudMetres = cloudMetres; s.cloudOffset = cloudOffset;
+    s.cloudSunDir = cloudSunDir; s.cloudSunCol = cloudSunCol;
     s.numFogs = 0;
     for (size_t i = 0; i < fogs.size() && i < RT_MAX_FOGS; i++)
         s.fogs[s.numFogs++] = fogs[i];

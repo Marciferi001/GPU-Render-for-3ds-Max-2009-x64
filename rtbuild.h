@@ -73,6 +73,13 @@ struct RtSceneData
                     emitTotal(0.0f), numWorldTris(0), worldRoot(-1), spatialSplits(true), bvhDuplicates(0), motionBlur(0), aoDist(0.0f), frameSeed(0), photonTable(0), photonRadius(0.0f)
     {
         exposure = rtV(1.0f, 1.0f, 1.0f);
+        sunDisc = sunDiscDir = rtV(0.0f, 0.0f, 0.0f);
+        sunDiscCos = 0.0f;
+        giMaxBounces = 0; aerialDist = 0.0f;
+        indirectClamp = 0.0f; sampler = 0;
+        cloudCover = 0.0f; cloudBase = 1200.0f; cloudTop = 3000.0f; cloudSize = 1500.0f; cloudDensity = 0.02f; cloudMetres = 1.0f;
+        cloudOffset = cloudSunDir = cloudSunCol = rtV(0.0f, 0.0f, 0.0f);
+        mediumDensity = 0.0f; mediumAlbedo = rtV(0.9f, 0.9f, 0.9f); mediumG = 0.6f; mediumMaxDist = 0.0f;
         ambient = background = skyColor = rtV(0.0f, 0.0f, 0.0f);
         memset(&cam, 0, sizeof(cam));
     }
@@ -121,6 +128,16 @@ struct RtSceneData
     // lights); sent and radius say how many went out and the radius used.
     int BuildPhotons(int count, float radius, unsigned int seed, int& sent, float& radiusUsed);
     unsigned int frameSeed;        // animation: noise pattern per frame (0 = still)
+    RtVec3 sunDisc, sunDiscDir;    // mr Physical Sky sun disc (RtScene::sunDisc)
+    float  sunDiscCos;
+    int    giMaxBounces;           // RtScene::giMaxBounces (Russian roulette)
+    float  aerialDist;             // RtScene::aerialDist
+    float  mediumDensity, mediumG, mediumMaxDist;   // RtScene::medium*
+    RtVec3 mediumAlbedo;
+    float  indirectClamp;          // RtScene::indirectClamp
+    int    sampler;                // RtScene::sampler
+    float  cloudCover, cloudBase, cloudTop, cloudSize, cloudDensity, cloudMetres;   // RtScene::cloud*
+    RtVec3 cloudOffset, cloudSunDir, cloudSunCol;
     std::vector<RtFog> fogs;       // Max Fog effects (at most RT_MAX_FOGS used)
 
     // Places mesh 'mesh' with the object -> world transform o2w (3x4,

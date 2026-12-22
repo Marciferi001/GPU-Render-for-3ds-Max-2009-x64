@@ -1589,6 +1589,20 @@ struct MaterialTable
                 m.anisoRotation = anRot * 3.14159265f / 180.0f;
                 GrLog(_T("    anisotropy %.2f, rotation %.0f deg"), aniso, anRot);
             }
+            float sheen = 0.0f, coat = 0.0f, coatRough = 0.0f, sss = 0.0f, disp = 0.0f;
+            pb->GetValue(pbr_sheen, t, sheen, iv);
+            pb->GetValue(pbr_coat, t, coat, iv);
+            pb->GetValue(pbr_coat_rough, t, coatRough, iv);
+            pb->GetValue(pbr_sss_radius, t, sss, iv);
+            pb->GetValue(pbr_dispersion, t, disp, iv);
+            m.sheen = sheen; m.coat = coat; m.coatAlpha = coatRough * coatRough;
+            m.sssRadius = sss; m.dispersion = disp;
+            int prio = 0;
+            pb->GetValue(pbr_priority, t, prio, iv);
+            m.priority = prio;
+            if (prio > 0) GrLog(_T("    nesting priority %d"), prio);
+            if (sheen > 0.0f || coat > 0.0f || sss > 0.0f || disp > 0.0f)
+                GrLog(_T("    sheen %.2f, coat %.2f (rough %.2f), subsurface %.3g, dispersion %.3f"), sheen, coat, coatRough, sss, disp);
 
             m.model = RT_MODEL_PBR;
             m.diffuse = ToRt(base);
@@ -1774,9 +1788,25 @@ struct MaterialTable
         return true;
     }
 
+    // A copy of material 'base' that casts no shadows (for objects with
+    // Cast Shadows off), made once per material.
+    std::map<int, int> noShadowOf;
+    int Shadowless(int base)
+    {
+        std::map<int, int>::iterator it = noShadowOf.find(base);
+        if (it != noShadowOf.end()) return it->second;
+        RtMaterial m = out[base];
+        m.noShadow = 1;
+        int id = Add(m, channel[base], vertexMap[base]);
+        data.matGbuf[id] = data.matGbuf[base];
+        noShadowOf[base] = id;
+        return id;
+    }
+
     // Material for one face. Multi/Sub-Object picks by material ID
-    // (modulo the number of sub-materials).
-    int ForFace(Mtl* mtl, int matID, DWORD wire)
+    // (modulo the number of sub-materials). noShadow: the object's Cast
+    // Shadows is off.
+    int ForFace(Mtl* mtl, int matID, DWORD wire, bool noShadow = false)
     {
         int depth = 0;
         while (mtl && depth++ < 8)
@@ -1789,7 +1819,8 @@ struct MaterialTable
             }
             break;
         }
-        return mtl ? FromMtl(mtl) : FromWireColor(wire);
+        int r = mtl ? FromMtl(mtl) : FromWireColor(wire);
+        return noShadow ? Shadowless(r) : r;
     }
 };
 
@@ -1860,7 +1891,7 @@ static void ExportMesh(INode* node, Mesh& mesh, const Matrix3& tm, Mtl* mtl, DWO
 
         RtTri tri;
         tri.v0 = p0; tri.e1 = e1; tri.e2 = e2;
-        tri.material = mats.ForFace(mtl, fc.getMatID(), wire);
+        tri.material = mats.ForFace(mtl, fc.getMatID(), wire, node && !node->CastShadows());
         if (matIdOf) (*matIdOf)[tri.material] = fc.getMatID();
 
         // Texture coordinates from the material's map channel.
@@ -2334,6 +2365,7 @@ static std::vector<VlPending> s_vlPending;
 struct MrSkySettings { float mult, haze, red, sat; RtVec3 ground; };
 static bool s_mrSky = false;           // an mr Sky light is on
 static bool s_mrEnv = false;           // the environment map is mr Physical Sky
+static Animatable* s_mrEnvMap = NULL;  // ... that map (its sun disc settings)
 static bool s_mrSunFound = false;      // an mr Sun exists (its direction is known)
 static RtVec3 s_mrSunDir;              // towards the sun
 static MrSkySettings s_mrSkyS, s_mrEnvS;
@@ -2700,7 +2732,7 @@ struct Walker
         std::map<int, int> remap;
         for (size_t k = 0; k < e.mats.size(); k++)
         {
-            int ni = mats.ForFace(node->GetMtl(), e.mats[k].matID, node->GetWireColor());
+            int ni = mats.ForFace(node->GetMtl(), e.mats[k].matID, node->GetWireColor(), !node->CastShadows());
             if (mats.channel[ni] != e.mats[k].channel || mats.vertexMap[ni]) return false;
             remap[e.mats[k].index] = ni;
         }
@@ -3043,6 +3075,7 @@ static void BakeEnvironment(const ExportInput& in, RtSceneData& out, ExportStats
         if (_tcsicmp(ecls.data(), _T("mr Physical Sky")) == 0)
         {
             s_mrEnv = true;
+            s_mrEnvMap = env;
             s_mrEnvS = MrReadSky(env, in.t);
             if (PbInt(env, _T("InheritFromSky"), in.t, 1) && s_mrSky) s_mrEnvS = s_mrSkyS;
             return;
@@ -3475,8 +3508,31 @@ static void MakeMrSky(RtSceneData& out)
     out.envW = w; out.envH = h;
     out.envMode = s_mrEnv ? RT_ENV_LATLONG : RT_ENV_SKYLIGHT;
     out.BuildSkyCdf();
-    if (s_mrEnv)
-        GrLog(_T("  mr Physical Sky: the camera sees the sky (the sun disc itself is not drawn)"));
+    if (s_mrEnv && s_mrSunFound && sun.z > -0.01f && !s_mrSuns.empty())
+    {
+        // The sun disc: the mr Sun's light spread over the real sun's size
+        // (0.2665 degrees radius), drawn Disk Scale times larger, x Disk
+        // Intensity, as mr Physical Sky's Sun Disk Appearance.
+        const float r0 = 0.2665f * kPi / 180.0f;
+        float scale = PbFloat(s_mrEnvMap, _T("sun_disk_scale"), 0, 4.0f);
+        float inten = PbFloat(s_mrEnvMap, _T("sun_disk_intensity"), 0, 1.0f);
+        float omega = 2.0f * kPi * (1.0f - cosf(r0));
+        RtVec3 E = out.lights[s_mrSuns[0].light].color * kPi;      // light colour C -> irradiance C x pi
+        out.sunDisc = E * (inten / omega);
+        // Its full brightness (thousands of times the sky's) turns every
+        // pixel it touches at all white, so its edge comes out as blocky
+        // as the pixels. Capped at 16 x the brightest sky it still burns
+        // out, but a partly covered pixel gets a partial value: a round edge.
+        float skyMax = 0.0f;
+        for (size_t i = 0; i < out.envTexels.size(); i++) skyMax = rtMaxf(skyMax, out.envTexels[i]);
+        float discMax = rtMaxf(out.sunDisc.x, rtMaxf(out.sunDisc.y, out.sunDisc.z));
+        if (skyMax > 0.0f && discMax > 16.0f * skyMax) out.sunDisc = out.sunDisc * (16.0f * skyMax / discMax);
+        out.sunDiscDir = sun;
+        out.sunDiscCos = cosf(r0 * rtMaxf(scale, 0.1f));
+        GrLog(_T("  mr Physical Sky: the camera sees the sky and the sun disc (scale %.1f, intensity %.2f)"), scale, inten);
+    }
+    else if (s_mrEnv)
+        GrLog(_T("  mr Physical Sky: the camera sees the sky"));
     if (!s_mrSunFound)
         GrLog(_T("  mr sky: no mr Sun in the scene - sun assumed overhead"));
 }
@@ -3619,6 +3675,7 @@ static void ExportFog(const ExportInput& in, RtSceneData& out)
     s_vlPending.clear();
     s_iesSky = s_haveSun = false;
     s_mrSky = s_mrEnv = s_mrSunFound = false;
+    s_mrEnvMap = NULL;
     s_mrSuns.clear();
     Interface* ip = GetCOREInterface();
     for (int i = 0; i < ip->NumAtmospheric(); i++)

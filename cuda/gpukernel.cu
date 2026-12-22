@@ -32,6 +32,10 @@
 #include <atomic>
 #include <mutex>
 #include <chrono>
+#include <stdlib.h>
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
 
 #include "../grc_api.h"
 
@@ -155,6 +159,7 @@ struct WfBuffers
     float* slotRes;      // per slot: r, g, b, background seen (escaped)
     float* slotAov;      // per slot: kAovFloats, or NULL
     int maxSlots, cap;
+    struct GrOptix* optix;   // OptiX DLL: the hit search on the RT cores, else NULL
 };
 
 struct WfSink
@@ -211,6 +216,8 @@ __global__ void WfGen(RtScene s, PassParams p, WfBuffers w, int k)
     t.depth = 0; t.giDepth = 0; t.layers = 0; t.primary = 1;
     t.sigma = rtV(0.0f, 0.0f, 0.0f);
     t.cat = -1; t.litInv = t.sigma;
+    t.chan = -1; t.sss = 0.0f; t.sssAlbedo = t.sigma;
+    t.sample = (short)n; rtInsideClear(t.inside);
     ray.slot = slot; ray.rng = rtHash(seed); ray.sx = sx; ray.sy = sy; ray.time = time;
 }
 
@@ -242,6 +249,7 @@ WfShade(RtScene s, WfBuffers w, int cur, int n)
     sink.slot = r.slot; sink.n = 0; sink.sx = r.sx; sink.sy = r.sy; sink.time = r.time; sink.rngBase = r.rng;
     unsigned int rng = r.rng;
     rtShadeTask(s, r.t, h.tri >= 0, h, r.sx, r.sy, r.time, rng, result, escaped, w.slotAov ? av : 0, sink);
+    if (s.indirectClamp > 0.0f && r.t.giDepth > 0) result = rtClampBounce(s, result);
     float* res = w.slotRes + (size_t)r.slot * 4;
     if (result.x != 0.0f) atomicAdd(&res[0], result.x);
     if (result.y != 0.0f) atomicAdd(&res[1], result.y);
@@ -285,6 +293,13 @@ __global__ void WfFinish(RtScene s, PassParams p, WfBuffers w, int k)
 }
 
 // AdaptivePass's bookkeeping after a pass's samples.
+// Test hook: an illegal write, which leaves the device's context broken
+// until cudaDeviceReset - as a driver time-out does (see grcRender).
+__global__ void GrFault(int* p)
+{
+    *(volatile int*)p = 1;
+}
+
 __global__ void WfEnd(PassParams p)
 {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
@@ -309,6 +324,12 @@ __global__ void WfEnd(PassParams p)
     if (e >= p.total) p.done[idx] = 1;
     else if (finished) p.done[idx] = 2;
 }
+
+// The OptiX host side (outside the anonymous namespace below: it includes
+// standard headers).
+#ifdef GR_OPTIX
+#include "optix_host.h"
+#endif
 
 //---------------------------------------------------------------------
 // Device scene upload
@@ -419,14 +440,20 @@ struct Job
     float* aovOut;                // render elements (width*height*RT_AOV_COUNT*3), or NULL
     bool wavefront;               // GrcOptions::wavefront
     int devices;
+    std::vector<int> devIds;       // CUDA device of each worker (the selected ones)
     std::vector<DeviceShare*> shares;
     std::vector<std::vector<int> > ownRows;   // progressive mode: interleaved strips per device
     bool buckets;
     int bandRows, numBands;
     std::atomic<int> nextBand;
+    GrcNextBandFn bandFn;         // the plugin's work queue, or NULL
+    void* bandUser;
     std::atomic<bool> abort;
     std::mutex errLock;
     std::string error;
+    std::atomic<int> optixUsed;   // devices whose hit search ran on OptiX
+    std::atomic<int> optixFailed; // ... that tried and couldn't
+    std::string optixError;
 
     void Fail(int device, const char* what, cudaError_t e)
     {
@@ -435,8 +462,9 @@ struct Job
         {
             char buf[512];
             cudaDeviceProp prop;
-            const char* name = (cudaGetDeviceProperties(&prop, device) == cudaSuccess) ? prop.name : "?";
-            _snprintf(buf, sizeof(buf), "GPU %d (%s): %s failed: %s", device, name, what,
+            const int id = device >= 0 && device < (int)devIds.size() ? devIds[device] : device;
+            const char* name = (cudaGetDeviceProperties(&prop, id) == cudaSuccess) ? prop.name : "?";
+            _snprintf(buf, sizeof(buf), "GPU %d (%s): %s failed: %s", id, name, what,
                       e == cudaSuccess ? "unknown" : cudaGetErrorString(e));
             buf[sizeof(buf) - 1] = 0;
             error = buf;
@@ -508,6 +536,14 @@ static cudaError_t WavefrontPass(DeviceScene& ds, const PassParams& p, WfBuffers
             if (n <= 0) break;
             cudaMemset(w.counts + (cur ^ 1), 0, sizeof(int));
             int nb = (n + 127) / 128;
+#ifdef GR_OPTIX
+            if (w.optix)
+            {
+                e = w.optix->Extend(w, cur, n);
+                if (e != cudaSuccess) return e;
+            }
+            else
+#endif
             WfExtend<<<nb, 128>>>(ds.scene, w, cur, n);
             WfShade<<<nb, 128>>>(ds.scene, w, cur, n);
             cur ^= 1;
@@ -520,6 +556,38 @@ static cudaError_t WavefrontPass(DeviceScene& ds, const PassParams& p, WfBuffers
 
 // Renders a set of image rows to completion (adaptive, progressive),
 // sharing snapshots along the way. Returns false on error or abort.
+// Per-generation tuning: the thread block of the path-tracing kernel
+// (x across the row, y rows). Measured with "grtest scene.grs --sweep";
+// a result that beats the default by more than a few percent goes here.
+// GR_BLOCK=XxY in the environment overrides it (that is what --sweep sets).
+struct GenTuning { int ccMajor; int bx, by; };
+static const GenTuning kTuning[] = {
+    { 2, 32, 4 },   // Fermi (Quadro 6000: 32x4 measured, 2.0)
+    { 3, 32, 4 },   // Kepler
+    { 5, 32, 4 },   // Maxwell
+    { 6, 32, 4 },   // Pascal
+    { 7, 32, 4 },   // Volta, Turing
+    { 8, 32, 4 },   // Ampere, Ada
+    { 9, 32, 4 },   // Hopper
+    { 10, 32, 4 },  // Blackwell
+    { 12, 32, 4 },  // Blackwell (RTX 50)
+};
+
+static dim3 TunedBlock(int devId)
+{
+    char v[32] = { 0 };
+    int bx = 0, by = 0;
+    if (GetEnvironmentVariableA("GR_BLOCK", v, sizeof(v)) > 0 && sscanf(v, "%dx%d", &bx, &by) == 2
+        && bx >= 8 && by >= 1 && bx * by <= 128 && bx * by % 32 == 0)   // kernels are built for 128 threads
+        return dim3(bx, by);
+    int major = 0;
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, devId);
+    dim3 b(32, 4);
+    for (size_t k = 0; k < sizeof(kTuning) / sizeof(kTuning[0]); k++)
+        if (kTuning[k].ccMajor <= major) b = dim3(kTuning[k].bx, kTuning[k].by);
+    return b;
+}
+
 static bool RenderRows(Job* job, int device, DeviceScene& ds, FrameBuffers& fb,
                        const std::vector<int>& rows, double& rate)
 {
@@ -544,13 +612,29 @@ static bool RenderRows(Job* job, int device, DeviceScene& ds, FrameBuffers& fb,
     p.rowMap = fb.dRowMap; p.accum = fb.dAccum; p.lumSq = fb.dLumSq; p.count = fb.dCount; p.done = fb.dDone;
     p.activeCounter = fb.dCounters; p.stillActive = fb.dCounters + 1;
 
-    const double targetMs = 50.0;
+    // A GPU that also drives a screen has a watchdog (Windows TDR, about
+    // 2 s per launch): keep its launches shorter and smaller.
+    int watchdog = 0;
+    cudaDeviceGetAttribute(&watchdog, cudaDevAttrKernelExecTimeout, job->devIds[device]);
+    const double targetMs = watchdog ? 25.0 : 50.0;
+    const int maxChunk = watchdog ? 4 : 16;
+    const dim3 block = TunedBlock(job->devIds[device]);
+    // Threads that fill the GPU (Fermi: 1536 per SM). A launch smaller than
+    // this leaves cores idle, so it measures a lower rate, so the next one
+    // would be smaller still: slow scenes got stuck at one row per launch,
+    // 4-7x slower. Below it more pixels cost hardly any extra time, so
+    // launches grow until they fill the GPU or take 5 x targetMs.
+    int numSm = 0;
+    cudaDeviceGetAttribute(&numSm, cudaDevAttrMultiProcessorCount, job->devIds[device]);
+    const double fillPixels = 1536.0 * (numSm > 0 ? numSm : 14);
     int chunk = 1;                   // samples per pixel this pass
     Clock::time_point lastSnap = Clock::now();
     Snapshot snap;
     std::vector<unsigned char> hDone;
     bool finished = false;
     double prevWork = 0.0;           // pixel-samples of the previous launch
+    double lastMs = 0.0;             // ... how long it took
+    int prevRows = 1;                // ... and its rows
 
     while (!job->abort && !finished)
     {
@@ -566,10 +650,20 @@ static bool RenderRows(Job* job, int device, DeviceScene& ds, FrameBuffers& fb,
             else
             {
                 double fit = targetMs * rate / ((double)width * chunk);
+                double fill = fillPixels / width;
+                if (fit < fill)
+                {
+                    double grow = lastMs < 5.0 * targetMs ? 2.0 * prevRows : prevRows;
+                    if (grow > fill) grow = fill;
+                    if (fit < grow) fit = grow;
+                }
                 double cap = prevWork > 0.0 ? 2.0 * prevWork / ((double)width * chunk) : fit;
                 if (fit > cap) fit = cap;
                 nrows = fit < 1.0 ? 1 : (int)fit;
+                // Whole blocks: the rows of a part-filled one cost nothing.
+                nrows = (nrows + block.y - 1) / block.y * block.y;
             }
+            prevRows = nrows;
             // Wavefront: always fill the queues. Each launch is one bounce, so
             // the 50 ms sizing isn't needed, and small segments (GI makes the
             // measured rate low) leave the GPU idle between host syncs.
@@ -578,7 +672,6 @@ static bool RenderRows(Job* job, int device, DeviceScene& ds, FrameBuffers& fb,
 
             p.r0 = r0; p.nrows = nrows; p.chunk = chunk;
             cudaMemset(fb.dCounters, 0, sizeof(int));
-            dim3 block(32, 4);
             dim3 grid((width + block.x - 1) / block.x, (nrows + block.y - 1) / block.y);
             Clock::time_point t0 = Clock::now();
             if (fb.wf) e = WavefrontPass(ds, p, *fb.wf, grid, block);
@@ -598,7 +691,8 @@ static bool RenderRows(Job* job, int device, DeviceScene& ds, FrameBuffers& fb,
                 double r = work / (ms > 0.01 ? ms : 0.01);
                 rate = rate > 0.0 ? (r < 2.0 * rate ? r : 2.0 * rate) : r;
             }
-            prevWork = (double)nrows * width * chunk;
+            prevWork = (double)prevRows * width * chunk;   // (not the cut-off last segment)
+            lastMs = ms;
             r0 += nrows;
         }
         if (job->abort) return false;
@@ -620,7 +714,7 @@ static bool RenderRows(Job* job, int device, DeviceScene& ds, FrameBuffers& fb,
         }
 
         // Bigger passes once the preview is up.
-        chunk = chunk * 2 > 16 ? 16 : chunk * 2;
+        chunk = chunk * 2 > maxChunk ? maxChunk : chunk * 2;
 
         // Share a snapshot for the display (not too often: it's a copy
         // of the whole buffer), and always at the end.
@@ -668,7 +762,7 @@ void DeviceWorker(Job* job, int device)
     DeviceShare& share = *job->shares[device];
     struct Done { DeviceShare& s; ~Done() { std::lock_guard<std::mutex> l(s.lock); s.finished = true; } } done = { share };
 
-    cudaError_t e = cudaSetDevice(device);
+    cudaError_t e = cudaSetDevice(job->devIds[device]);
     if (e != cudaSuccess) { job->Fail(device, "cudaSetDevice", e); return; }
 
     // The kernel spills registers to local memory; on Fermi that is
@@ -712,6 +806,7 @@ void DeviceWorker(Job* job, int device)
         wfb.maxSlots = (int)slots;
         wfb.cap = (int)(2 * slots);
         wfb.slotAov = NULL;
+        wfb.optix = NULL;
         if (!DevAlloc(allocs, wfb.q[0], (size_t)wfb.cap) || !DevAlloc(allocs, wfb.q[1], (size_t)wfb.cap) ||
             !DevAlloc(allocs, wfb.hit, (size_t)wfb.cap) || !DevAlloc(allocs, wfb.counts, 2) ||
             !DevAlloc(allocs, wfb.slotRes, slots * 4) ||
@@ -722,6 +817,19 @@ void DeviceWorker(Job* job, int device)
         }
         fb.wf = &wfb;
     }
+#ifdef GR_OPTIX
+    GrOptix optix;                   // after the buffers: destroyed first
+    if (fb.wf)
+    {
+        if (optix.Init(*job->scene)) { wfb.optix = &optix; job->optixUsed++; }
+        else if (!optix.error.empty())
+        {
+            job->optixFailed++;
+            std::lock_guard<std::mutex> l(job->errLock);
+            job->optixError = optix.error;
+        }
+    }
+#endif
 
     double rate = 0.0;               // active pixel-samples per ms, kept across bands
     if (!job->buckets)
@@ -734,10 +842,22 @@ void DeviceWorker(Job* job, int device)
     std::vector<int> rows;
     for (;;)
     {
-        int b = job->nextBand++;
-        if (b >= job->numBands || job->abort) break;
-        int y0 = b * job->bandRows;
-        int y1 = y0 + job->bandRows < job->height ? y0 + job->bandRows : job->height;
+        int y0, y1;
+        if (job->bandFn)
+        {
+            if (job->abort || !job->bandFn(job->bandUser, &y0, &y1)) break;
+            if (y0 < 0) y0 = 0;
+            if (y1 > job->height) y1 = job->height;
+            if (y1 - y0 > job->bandRows) y1 = y0 + job->bandRows;
+            if (y1 <= y0) continue;
+        }
+        else
+        {
+            int b = job->nextBand++;
+            if (b >= job->numBands || job->abort) break;
+            y0 = b * job->bandRows;
+            y1 = y0 + job->bandRows < job->height ? y0 + job->bandRows : job->height;
+        }
         rows.clear();
         for (int y = y0; y < y1; y++) rows.push_back(y);
         if (!RenderRows(job, device, ds, fb, rows, rate)) break;
@@ -771,7 +891,18 @@ GRC_EXPORT int __cdecl grcDeviceInfo(int index, GrcDeviceInfo* out)
     out->ccMinor = p.minor;
     out->multiprocessors = p.multiProcessorCount;
     out->memBytes = p.totalGlobalMem;
+    out->pciDomain = p.pciDomainID;
+    out->pciBus = p.pciBusID;
+    out->pciDevice = p.pciDeviceID;
     return 1;
+}
+
+GRC_EXPORT int __cdecl grcLayout(unsigned* out, int n)
+{
+    unsigned s[GRC_LAYOUT_COUNT];
+    grcLayoutSizes(s);
+    for (int i = 0; i < n && i < GRC_LAYOUT_COUNT; i++) out[i] = s[i];
+    return GRC_LAYOUT_COUNT;
 }
 
 GRC_EXPORT int __cdecl grcRender(const RtScene* scene, int width, int height, int aaGrid,
@@ -800,10 +931,23 @@ GRC_EXPORT int __cdecl grcRender(const RtScene* scene, int width, int height, in
     job.timedOut = false;
     job.aovOut = options ? options->aov : NULL;
     job.wavefront = options && options->wavefront != 0;
+    job.optixUsed = 0; job.optixFailed = 0;
     const size_t bytesPerPixel = kBytesPerPixel + (job.aovOut ? kAovFloats * sizeof(float) : 0);
+    // The selected devices (GrcOptions::deviceMask; 0 = all).
+    unsigned mask = options ? options->deviceMask : 0u;
+    for (int d = 0; d < devices && d < 32; d++)
+        if (mask == 0u || ((mask >> d) & 1u)) job.devIds.push_back(d);
+    if (job.devIds.empty())
+    {
+        if (err && errLen > 0) _snprintf(err, errLen, "None of the selected GPUs is installed.");
+        return GRC_ERROR;
+    }
+    devices = (int)job.devIds.size();
     job.devices = devices;
     job.abort = false;
     job.nextBand = 0;
+    job.bandFn = options ? options->nextBand : NULL;
+    job.bandUser = options ? options->bandUser : NULL;
 
     // Memory: the scene goes to every device; the frame buffers must fit
     // in what is left. Whole-frame progressive rendering needs a buffer
@@ -811,19 +955,55 @@ GRC_EXPORT int __cdecl grcRender(const RtScene* scene, int width, int height, in
     const double MB = 1024.0 * 1024.0;
     size_t sceneBytes = SceneBytes(*scene);
     size_t minFree = (size_t)-1;
+    int resets = 0;
+    std::string resetInfo;           // what each reset did, for the error message
     for (int d = 0; d < devices; d++)
     {
         size_t fr = 0, tot = 0;
-        if (cudaSetDevice(d) == cudaSuccess && cudaMemGetInfo(&fr, &tot) == cudaSuccess && fr < minFree)
-            minFree = fr;
+        const int id = job.devIds[d];
+        cudaError_t e = cudaSetDevice(id);
+        if (e == cudaSuccess) e = cudaMemGetInfo(&fr, &tot);
+        if (e != cudaSuccess)
+        {
+            // Left broken by an earlier failure (e.g. a driver reset after a
+            // time-out): reset the device and look again. cudaDeviceReset acts
+            // on the current device, so make sure it is this one.
+            cudaError_t first = e;
+            cudaGetLastError();
+            cudaSetDevice(id);
+            cudaError_t rr = cudaDeviceReset();
+            cudaGetLastError();
+            resets++;
+            fr = 0;
+            e = cudaSetDevice(id);
+            if (e == cudaSuccess) e = cudaFree(0);            // a fresh context
+            if (e == cudaSuccess) e = cudaMemGetInfo(&fr, &tot);
+            if (e != cudaSuccess) fr = 0;
+            char b[192];
+            _snprintf(b, sizeof(b), " GPU %d: %s; reset: %s; then: %s.", id, cudaGetErrorName(first),
+                      cudaGetErrorName(rr), cudaGetErrorName(e));
+            resetInfo += b;
+        }
+        if (fr < minFree) minFree = fr;
     }
+    if (stats) stats->gpuReset = resets;
     if (minFree == (size_t)-1) minFree = 0;
     const size_t reserve = 160u * 1024u * 1024u;      // context, kernel stacks, driver
+    if (resets > 0 && minFree == 0)
+    {
+        // Tested on 2 x Quadro 6000 (CUDA 8, driver R390): after a GPU fault
+        // the reset succeeds but no new context can be made in this process
+        // (cudaErrorDevicesUnavailable) - only restarting Max frees the GPUs.
+        if (err && errLen > 0)
+            _snprintf(err, errLen, "The GPUs could not be recovered after an earlier GPU failure; restart Max to use them again.%s",
+                      resetInfo.c_str());
+        return GRC_ERROR;
+    }
     if (sceneBytes + reserve + 16u * 1024u * 1024u > minFree)
     {
         if (err && errLen > 0)
-            _snprintf(err, errLen, "Scene needs %.0f MB of GPU memory, only %.0f MB free. Lower the texture size limit.",
-                      sceneBytes / MB, minFree / MB);
+            _snprintf(err, errLen, "Scene needs %.0f MB of GPU memory, only %.0f MB free. Lower the texture size limit, or close other programs using the GPU; if it says 0 MB, restart Max.%s",
+                      sceneBytes / MB, minFree / MB, resetInfo.c_str());
         return GRC_ERROR;
     }
     // Frame buffers may use up to 60% of what remains, at most 1.5 GB.
@@ -840,8 +1020,22 @@ GRC_EXPORT int __cdecl grcRender(const RtScene* scene, int width, int height, in
     double progressiveBytes = (double)maxOwn * width * bytesPerPixel;
 
     int mode = options ? options->bucketMode : 0;
-    job.buckets = mode == 1 || progressiveBytes > avail;
-    if (job.buckets)
+    job.buckets = mode == 1 || progressiveBytes > avail || job.bandFn != NULL;
+    if (job.bandFn)
+    {
+        // The plugin's queue: its band height, which must fit.
+        int fitRows = (int)(avail / ((double)width * bytesPerPixel));
+        int rows = options->bucketRows;
+        if (rows < 1 || rows > fitRows)
+        {
+            if (err && errLen > 0)
+                _snprintf(err, errLen, "Work-queue bands of %d rows do not fit in GPU memory (at most %d).", rows, fitRows);
+            return GRC_ERROR;
+        }
+        job.bandRows = rows;
+        job.numBands = 0;             // the plugin knows
+    }
+    else if (job.buckets)
     {
         // Bands of about a million pixels (or what fits): enough of them
         // that the GPUs stay evenly busy to the end, and the image fills
@@ -980,6 +1174,10 @@ GRC_EXPORT int __cdecl grcRender(const RtScene* scene, int width, int height, in
         for (int d = 0; d < devices; d++) taken += shares[d].samplesTaken;
         stats->samplesTaken = (double)taken;
         stats->timedOut = job.timedOut ? 1 : 0;
+        stats->optix = job.optixUsed;
+        stats->optixFailed = job.optixFailed;
+        if (job.optixFailed && err && errLen > 0)
+            _snprintf(err, errLen, "%s", job.optixError.c_str());     // a note: the render itself went on
     }
 
     if (!job.error.empty())
@@ -988,7 +1186,7 @@ GRC_EXPORT int __cdecl grcRender(const RtScene* scene, int width, int height, in
         // unusable; reset every device so the next render starts clean.
         for (int d = 0; d < devices; d++)
         {
-            cudaSetDevice(d);
+            cudaSetDevice(job.devIds[d]);
             cudaDeviceReset();
         }
         if (err && errLen > 0)
@@ -998,6 +1196,17 @@ GRC_EXPORT int __cdecl grcRender(const RtScene* scene, int width, int height, in
         }
         return GRC_ERROR;
     }
+    // Test hook: GR_TEST_GPU_FAULT=1 in the environment breaks the GPUs
+    // after a good render, as a driver time-out does, so the next render's
+    // recovery (reset before it, log line) can be tested.
+    char fault[8] = { 0 };
+    if (GetEnvironmentVariableA("GR_TEST_GPU_FAULT", fault, sizeof(fault)) > 0 && fault[0] == '1')
+        for (int d = 0; d < devices; d++)
+        {
+            cudaSetDevice(job.devIds[d]);
+            GrFault<<<1, 1>>>((int*)16);
+            cudaDeviceSynchronize();
+        }
     return aborted ? GRC_ABORTED : GRC_OK;
 }
 
@@ -1140,7 +1349,14 @@ GRC_EXPORT int __cdecl grcDenoise(float* rgba, const float* normal, const float*
     if (cudaSetDevice(0) != cudaSuccess) return GRC_ERROR;
     const size_t n = (size_t)w * h;
     size_t freeB = 0, totB = 0;
-    cudaMemGetInfo(&freeB, &totB);
+    if (cudaMemGetInfo(&freeB, &totB) != cudaSuccess)
+    {
+        cudaGetLastError();
+        cudaDeviceReset();          // left broken by an earlier failure
+        cudaSetDevice(0);
+        freeB = 0;
+        cudaMemGetInfo(&freeB, &totB);
+    }
     if (n * 18 * sizeof(float) + (64u << 20) > freeB)
     {
         if (err && errLen > 0) _snprintf(err, errLen, "not enough GPU memory for denoising");
@@ -1180,6 +1396,8 @@ GRC_EXPORT int __cdecl grcDenoise(float* rgba, const float* normal, const float*
     if (e != cudaSuccess)
     {
         if (err && errLen > 0) _snprintf(err, errLen, "%s", cudaGetErrorString(e));
+        cleanup.a.clear();          // freed by the reset
+        cudaDeviceReset();          // so the next render starts clean
         return GRC_ERROR;
     }
     return GRC_OK;

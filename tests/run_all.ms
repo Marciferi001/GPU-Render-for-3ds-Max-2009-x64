@@ -21,7 +21,7 @@ filein (GR_TESTS + "gr_options.ms")
         #("texture_compression_test", "grSet \"compressTextures\" 1; global GR_TC_TAG = \"on\""),
         #("ao_clay_test", "grSet \"clay\" 0; global GR_AC_TAG = \"normal\""),
         #("ao_clay_test", "grSet \"clay\" 1; global GR_AC_TAG = \"clay\""),
-        #("s_items_test", ""), #("maps_aniso_test", ""), #("lights_denoise_test", ""), #("alpha_map_test", ""), #("atmosphere_test", ""), #("convert_test", ""), #("particles_test", ""),
+        #("s_items_test", ""), #("maps_aniso_test", ""), #("lights_denoise_test", ""), #("alpha_map_test", ""), #("atmosphere_test", ""), #("convert_test", ""), #("particles_test", ""), #("realism_test", ""),
         -- animation checks (probes; they load or reset their own scenes)
         #(@"..\probes\animsky", "loadMaxFile (GR_TESTS + @\"scenes\\daylight_ies.max\") quiet:true; global ISUseGPU = false; global ASSingle = false"),
         #(@"..\probes\animsky", "loadMaxFile (GR_TESTS + @\"scenes\\daylight_ies.max\") quiet:true; global ISUseGPU = true; global ASSingle = false"),
@@ -44,6 +44,8 @@ filein (GR_TESTS + "gr_options.ms")
         -- A leftover exposure control (e.g. mr Photographic from the mental ray
         -- probes) would darken every GPU image; tests that want one set their own.
         SceneExposureControl.exposureControl = undefined
+        -- GRWorkQueue = true: every test through the plugin's work queue (workQueue option).
+        if GRWorkQueue == true do try (GPURender.setOption "workQueue" 1) catch ()
         if r[2] != "" do execute r[2]
         try (filein (GR_TESTS + @"scenes\" + n + ".ms")) catch (err = getCurrentException())
         grRestore()

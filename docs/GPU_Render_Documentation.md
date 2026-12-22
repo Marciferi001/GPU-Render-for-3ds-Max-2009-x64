@@ -1,6 +1,6 @@
-# GPU Render 2.0 for 3ds Max 2009 x64
+# GPU Render 2.1 for 3ds Max 2009 x64
 
-A CUDA-accelerated renderer for Autodesk 3ds Max 2009 (64-bit). It renders the whole image on NVIDIA GPUs (built and tested on 2 × Quadro 6000) with ray tracing and path-traced global illumination, for Max's Standard materials, lights and maps and its own GPU PBR Material. If no usable GPU is found, the same code runs on the CPU. Version 2.0 focuses on ray tracing and path tracing only: V-Ray support (version 1.0) has been removed.
+A CUDA-accelerated renderer for Autodesk 3ds Max 2009 (64-bit). It renders the whole image on NVIDIA GPUs (built and tested on 2 × Quadro 6000) with ray tracing and path-traced global illumination, for Max's Standard materials, lights and maps and its own GPU PBR Material. If no usable GPU is found, the same code runs on the CPU. Since version 2.0 it does ray tracing and path tracing only: V-Ray support (version 1.0) has been removed. Version 2.1 adds the realism options (bloom, haze, clouds, subsurface scattering and more) and support for newer NVIDIA cards.
 
 ![The test scene at 2560 × 1440 with global illumination (path tracing), rendered on 2 × Quadro 6000.](img/gi_1440p.jpg)
 
@@ -51,6 +51,38 @@ Because the directions are random, each sample is an estimate. Averaging many sa
 ---
 
 # 1. Changelog
+
+### Version 2.1 — Realism
+- **Image effects** on the finished image (all off by default, set with `GPURender.setOption`, saved with the scene): `bloom` (0–0.5) and `bloomSize`, `glare` (0–0.5) with `glareSpikes` and `glareAngle` (star spikes on bright points), `chromaticAberration` (±0.05), `lensDistortion` (±0.5; − = barrel), `filmGrain` (0–1), `filmic` 1 (ACES-like highlight roll-off; only when no exposure control is set).
+- **Longer light paths:** `giMaxBounces` (0–32): past GI Bounces, paths go on at random (Russian roulette) up to this many bounces — brighter, more correct interiors at little extra time. 0 = off.
+- **Aerial perspective:** `aerialDistance`: camera rays fade towards the sky colour with distance, 63% at this distance (scene units). 0 = off.
+- **Scattering medium (sun shafts, haze; needs GI):** `mediumDensity` (per unit; 1/density is the average distance light goes before scattering), `mediumAlbedo` (0–1), `mediumAnisotropy` (−0.95..0.95; + = forward, the bright glow around the sun), `mediumDistance` (how far it reaches along rays that leave the scene to the sky; 0 = not at all, right for interiors where the outside should stay clear; set it for outdoor haze). Lights that cast shadows give shafts.
+- **GPU PBR Material:** Sheen (velvet, cloth rim), Clear coat and coat roughness (car paint, varnish), SSS dist (subsurface scattering: wax, skin, soap, marble — the mean distance light travels inside, in scene units; the Base Color sets the colour), Dispersion (IOR spread from red to blue: 0.044 for diamond; needs Transmission).
+- **Ocean:** `scripts\GPURender_Ocean.ms` makes an ocean mesh from a wind-driven wave spectrum (Tessendorf): wind speed and direction, choppiness, units per metre, seed and time.
+- **Slow scenes keep the GPU full:** the one-kernel mode sized each GPU launch to about 50 ms; when a scene got slow the launches shrank to one row of pixels, most of the GPU sat idle, and the measured speed fell further. Launches now grow until they fill the GPU. Measured before the fix on 2 x Quadro 6000 (960 x 540), one-kernel / wavefront: haze + 12 bounces 66.8 / 14.7 s, subsurface wax 160 / 22 s, 12 bounces without haze 15.1 / 12.2 s. After the fix (22 Dec, same images): 27.1 s, 22.3 s and 13.5 s with one kernel; wavefront mode is still faster for the hazy room. On an RTX 5080 (22 Dec) normal mode is the faster one in both: room 0.96 / 1.83 s, wax 1.17 / 3.06 s; bench unchanged (0.18 s at AA 2, 0.51 s at AA 6).
+- **Material Editor preview:** with GPU Render as the production renderer (and the Material Editor locked to it, Max's default) the sample slots are traced by GPU Render and show every effect. The Scanline preview now also shows Sheen, Clear coat and a stand-in for SSS (not dispersion).
+- **Environment photos** are converted once to a 4096 x 2048 sky, about 11 s; later renders of the same map reuse it.
+- **Render Setup > GPU Render: Realism** (second rollup): all of these options with check boxes and spinners. Bloom, glare, grain, fringe, distortion and cloud cover are in percent; haze is per 1000 units (MAXScript keeps its own values: `bloom` 0.05 = 5 %).
+- **Low-noise sampling** (`lowNoiseSampling` 1): spreads each pixel's samples evenly (Owen-scrambled (0,2)-sequence) instead of at random. Measured on the CPU at equal samples: 36 % less noise on the benchmark scene (better than doubling the samples), 12 % in the hazy room, 8 % on subsurface wax. The noise pattern changes, the average image does not.
+- **Firefly clamp on bounce light only** (`clampBounceOnly` 1): bright highlights, lamps and mirrored suns keep their full brightness (glare and bloom get more to work with); only bounce light is limited.
+- **Nesting priority (GPU PBR Material):** for glass, liquids and ice that touch. Let the objects overlap a little (water 0.5-1 mm into the glass wall) and give each a number; where they overlap the higher one is what is really there, e.g. glass 3, ice 2, water 1. Reflections and bending then use the real pair of materials (glass to water, not glass to air). 0 = off. The objects need closed meshes and different materials.
+- **Clouds** (`cloudCover` 0-1, `cloudBase` / `cloudTop` / `cloudSize` in metres, `cloudDensity`, `cloudSeed`): cumulus clouds in the sky, lit by the brightest directional light (or mr Sun) and the sky; also in mirrors and water. They do not dim the sunlight on the ground. Heights use the system unit scale. Some cloud rims can look like smooth bright arcs; another `cloudSeed` moves them.
+- **Total internal reflection** in GPU PBR glass: light that meets the inside of the glass at a flat angle is now reflected instead of lost, so prisms, gems and glass blocks are no longer dark. Images with such glass change.
+- **Speed on Fermi cards:** on 2 x Quadro 6000 most test scenes take about 5-20 % longer than in the build before these last additions, also with the options off (the GPU program is larger).
+- **RTX 5080:** the four released-build scenes (room with haze, wax, drink, clouds) match the Quadro 6000 images: same average brightness, at most 0.1 % of the pixels visibly different. Times with 2 x Quadro 6000 / RTX 5080: 19.2 / 1.1 s, 24.9 / 1.3 s, 71.1 / 3.1 s, 1.6 / 0.3 s.
+- New tests: `tests\scenes\realism_test.ms` (nine real-scenario scenes, each without and with the new features) and `tests\probes\realism_values.ms` (the typical values in chapter 3, low and high).
+
+### Version 2.1 — Several CUDA back ends, choosing GPUs
+- **Back ends for every NVIDIA generation from Fermi to Blackwell:** besides the CUDA 8 back end (now `gpurender_cuda8.dll`: Fermi to Maxwell, Pascal through the driver's compiler), `gpurender_cuda11.dll` (CUDA 11.4: Kepler 3.5 to Ampere, runs on Windows 7 drivers R470+) and `gpurender_cuda12.dll` (CUDA 12.9: Maxwell to Blackwell, Windows 10/11). GPU Render loads every one it finds next to the plugin and gives each GPU to the newest one with native code for it; GPUs on different back ends render one image together through the work queue (below). `GPURender.listDevices()` shows which back end each GPU uses, and why a back end is not used. A back end built with a different scene layout than the plugin is refused (checked at load).
+- **Which GPUs render** is now a choice per machine: `GPURender.listDevices()` lists the installed GPUs (number, name, compute capability, memory, used or not), `GPURender.setDevices "0,2"` or `"all"` picks them, `GPURender.getDevices()` reads the choice. It is saved in Max's plugcfg folder (`gpurender.ini`), not with the scene, because scenes move between PCs with different cards, and applies to production renders and ActiveShade. The panel and the log's Trace line name the GPUs used. GPU denoising runs on the first GPU.
+- **GPUs and CPU together (work queue):** add `cpu` to the list (`GPURender.setDevices "all,cpu"`) and the CPU renders part of the image alongside the GPUs: the GPUs take the next band of rows (about a sixteenth of the image) and the CPU's threads the next single row whenever they are free, so the faster takes more and the CPU never holds up the end with a band of its own. The CPU renders on the cores left after one per GPU in use (each GPU needs a core to feed it); with none left - e.g. 2 cores and 2 GPUs - it stays out and the log says so. The image then fills in band by band instead of all at once. The CPU takes every sample (no adaptive sampling) and ignores the time limit. The log's "Work queue:" lines say how many bands the GPUs and how many rows the CPU took. `GPURender.setOption "workQueue" 1` (not saved) sends a GPU-only render through the same queue, for testing.
+- **Device report:** `GPURender.deviceReport()` returns (and saves to %TEMP%\gpurender_report.txt) the Windows version, the CUDA version the driver supports, every GPU with its back end, and a short benchmark: `gpurender_bench.grs` (installed next to the plugin) rendered on each GPU alone, with its time, mean brightness and an image checksum (equal on the same card type and back end). Paste it into bug reports.
+- **GPUs... button** in the GPU Render rollup: a menu with a tick per GPU (and its back end) and "CPU joins the GPUs" - the same per-machine choice as `GPURender.setDevices`.
+- **OptiX back end (experimental, not in the release):** `gpurender_optix.dll` (CUDA 12.9 + OptiX 9.0), built only with `build_optix.bat`; if it is put in the plugins folder it takes Turing and newer GPUs. On an RTX 5080 it made wavefront mode ~25-30% faster, but wavefront mode is ~3x slower than the normal mode there, so it brings no speed-up in practice and is kept for later work only. In wavefront mode it finds each ray's closest hit on the RT cores (the one-kernel mode runs as in CUDA 12; on the small bench scene the one-kernel mode was faster on an RTX 5080); shading and shadow rays still run in the CUDA code (shadow rays on the RT cores are next). Motion-blurred scenes use the CUDA hit search. Needs driver R570+; when OptiX can't start the log says why and the CUDA search is used. The log's "OptiX:" line says which happened.
+- **Per-generation tuning:** `grtest scene.grs --sweep [--gpu N]` renders the scene with each thread-block shape and prints the times and the fastest; results for a card go into the tuning table in gpukernel.cu. `GR_BLOCK=32x2` (environment) overrides the table for testing.
+- **G-buffer for render effects:** GPU Render now fills Max's G-buffer channels (Object ID, Material ID, Z, and coverage when asked) on the rendered image whenever an active render effect needs them, so Lens Effects (Glow, Star, Streak...) set to an Object ID or Material ID work, as do other effects that pick by ID or depth. The values come from the centre of each pixel, as with Scanline. The log says which channels were filled.
+- **Fixes from the logo project (14 Dec):** the mr Physical Sky's sun disc is drawn (its Sun Disk Scale and Intensity) for camera rays and in mirror-smooth reflections and refraction, so a low sun shows in the sky and in calm water; rougher surfaces show it as the sun light's highlight as before; **Cast Shadows** off in Object Properties is honoured (shadow rays pass the object; it still shows and reflects); the GPU PBR Material's **emission strength** goes up to 1,000,000 (glowing signs under mr Photographic exposure need tens of thousands); after a GPU failure (e.g. a driver reset, "0 MB free") the next render resets the GPU and uses it again instead of falling back to the CPU until Max restarts; GPUs that also drive a screen get shorter passes to stay clear of the Windows time-out.
+- **Scene files and grtest.exe:** `GPURender.saveScene "<file>.grs"` makes the next render also write its exported scene and settings to that file. `grtest.exe` (in the plugins folder) renders such a file with any back end, without Max: `grtest scene.grs [--dll gpurender_cuda12.dll] [--gpu N] [--out image.ppm] [--wavefront | --megakernel] [--aa N]`; `grtest --report` prints the same device report as Max, for every back end. Scene files only load in the GPU Render build that wrote them.
 
 ### Version 2.0 update — Fixes from testing (8–9 Dec)
 - **Render elements under the mr Photographic Exposure Control** stay in the scene's physical units (physical scale / pi brighter than the exposed main image, 477 times at the default 1500), as mental ray's own elements do: measured within 1% of mental ray (tests\probes\mrexpo_elements2.ms). Only the main image is exposed.
@@ -331,21 +363,34 @@ Because the directions are random, each sample is an estimate. Averaging many sa
 ### Requirements
 
 - 3ds Max 2009 **64-bit**.
-- An NVIDIA GPU with CUDA support (Fermi / compute capability 2.0 or newer, e.g. Quadro 6000) and a driver supporting CUDA 8 (e.g. R375 / 377.83). Without one, GPU Render renders on the CPU.
+- An NVIDIA GPU (Fermi / compute capability 2.0 or newer) and a driver for the back end that serves it - without one, GPU Render renders on the CPU:
+
+| GPU generation (compute capability) | Back end used | Driver needed | Windows |
+|---|---|---|---|
+| Fermi 2.x (Quadro 6000, GTX 400/500) | gpurender_cuda8.dll | R375+ (CUDA 8), last Fermi driver R390 | 7 |
+| Kepler 3.0 (GTX 650 Ti, GTX 680) | gpurender_cuda8.dll | R375+ | 7, 10 |
+| Kepler 3.5/3.7 (GT 710, Tesla K40/K80) | gpurender_cuda11.dll | R470+ (CUDA 11.4); last Kepler driver R470 | 7, 10, 11 |
+| Maxwell 5.x (GTX 950M, GTX 980) | gpurender_cuda12.dll if installed, else cuda11 / cuda8 | R575+ for CUDA 12.9 (cuda11: R470+) | 10, 11 (7: cuda11) |
+| Pascal 6.x (Tesla P100, GTX 1080) | gpurender_cuda12.dll, else cuda11 | as Maxwell | as Maxwell |
+| Volta 7.0 | gpurender_cuda12.dll, else cuda11 | R575+ | 10, 11 |
+| Turing 7.5 to Blackwell 12.0 (RTX 20 to RTX 50) | gpurender_cuda12.dll | R575+ | 10, 11 |
+
+  `GPURender.listDevices()` shows which back end each GPU got and why a back end is not used. With an older driver than a back end needs, the next older back end that runs takes the card.
 - Leave **SLI off**: GPU Render uses each GPU separately.
 
 ### Installing
 
 1. Close 3ds Max.
-2. Copy **gpurender.dlr** and **gpurender_cuda.dll** into the Max **plugins** folder (e.g. `C:\Program Files\Autodesk\3ds Max 2009\plugins`). Always copy both together — they must be from the same build.
+2. Copy **gpurender.dlr**, the **gpurender_cuda*.dll** files (CUDA 8, and CUDA 11 / 12 when included) and **grtest.exe** / **gpurender_bench.grs** into the Max **plugins** folder (e.g. `C:\Program Files\Autodesk\3ds Max 2009\plugins`). Always copy them together — they must be from the same build.
 3. Start Max, open **Rendering > Render Setup** (F10), and under **Common > Assign Renderer** choose **GPU Render** as the Production renderer.
-4. The **GPU Render** rollup on the Renderer tab shows which GPUs were found, e.g. "GPU: 2 x Quadro 6000".
+4. The **GPU Render** rollup on the Renderer tab shows which GPUs were found, e.g. "GPU: 2 x Quadro 6000". **GPUs...** next to it picks which GPUs render on this PC and whether the CPU joins them.
+5. A leftover `gpurender_cuda.dll` from 2.0 can be deleted once `gpurender_cuda8.dll` is there.
 
 ### Building from source
 
 - Plugin: Visual Studio 2005 **SP1** (compiler 14.00.50727.762) and the 3ds Max 2009 SDK. Run `build.bat` (or open `GPURender.sln`). `build.bat install` also copies the plugin into Max's plugins folder.
-- CUDA back end: CUDA 8.0 and Visual Studio 2015. Run `build_cuda.bat`.
-- Build logs: `build.log` and `build_cuda.log` next to the scripts.
+- CUDA back ends: `build_cuda.bat` (CUDA 8.0 + Visual Studio 2015; also builds grtest.exe), `build_cuda11.bat` (CUDA 11.4 + VS 2019), `build_cuda12.bat` (CUDA 12.9 + VS 2022). Experimental, not released: `build_optix.bat` (CUDA 12.9 + VS 2022 + OptiX SDK 9.0 in C:\SDK\optix-sdk-9.0.0, or set OPTIX_SDK).
+- Build logs: `build.log`, `build_cuda.log`, `build_cuda11.log`, `build_cuda12.log`, `build_optix.log` next to the scripts.
 - See `CONTRIBUTING.md` for how to contribute changes.
 
 ---
@@ -382,6 +427,31 @@ All settings are on **Render Setup > Renderer > GPU Render** and are saved with 
 **Samples per pixel** = Antialiasing² × Paths per AA sample. For example, AA 2 and Paths 4 give 16; AA 4 and Paths 8 give 128.
 
 The info area at the bottom of the rollup shows the last render: object, triangle, material and map counts, export and trace times, the device used, GPU memory, and any errors.
+
+### GPU Render: Realism
+
+The second rollup on the same tab (closed at first). Everything here is off by default and saved with the scene. The MAXScript name is for `GPURender.setOption`; its values are not in percent (bloom 5 % = 0.05), and `mediumDensity` is per unit instead of per 1000 units.
+
+| Setting | MAXScript | What it does | Typical values |
+|---|---|---|---|
+| Filmic highlights | `filmic` | Bright areas roll off softly instead of clipping. Only when no exposure control is set. The whole image gets darker and softer in colour: raise Exposure (stops) by 0.5-1. | On for very bright scenes |
+| Bloom %, size | `bloom`, `bloomSize` | Soft glow around bright areas. | 3-10 %, size 1 |
+| Glare %, spikes, angle | `glare`, `glareSpikes`, `glareAngle` | Star spikes on bright points. Turn on *Firefly clamp on bounce light only* with it, or the spikes stay faint. | 5-10 %, 6 spikes |
+| Grain % | `filmGrain` | Film grain. | 5-15 % |
+| Colour fringe % | `chromaticAberration` | Colour edges towards the corners, as from a simple lens. | 0.3-0.6 % |
+| Distort % | `lensDistortion` | Bends the image; negative = barrel (wide-angle lens). | -5 to 5 % |
+| Low-noise sampling | `lowNoiseSampling` | Spreads the samples evenly: less noise in the same time (12 % less in a sunny test scene on the GPU). | On |
+| Firefly clamp on bounce light only | `clampBounceOnly` | Highlights and lamps keep their full brightness; only bounce light is limited. | On with bloom or glare |
+| Caustics | `caustics` | Bright patterns of light focused by glass and shiny metal, and a real shadow under clear glass. | Off; on for glass close-ups |
+| Max bounces | `giMaxBounces` | Light paths may go on past Diffuse bounces, up to this many. 0 = off. | 8-12 for interiors |
+| Fade dist | `aerialDistance` | Far objects fade towards the sky colour; 63 % at this distance (scene units). 0 = off. | About the distance to the farthest objects |
+| Haze (/1000) | `mediumDensity` | Haze or dust that scatters light (sun shafts), per 1000 units. Needs Global illumination. | 1-4 for a 6 m room in centimetres; 0.1-0.3 for a view 4000 units deep |
+| Brightness | `mediumAlbedo` | How much of the light the haze passes on; lower = darker, sooty (0.5 is smoke). | 0.9; 1 for clean mist |
+| Haze forward | `mediumAnisotropy` | Above 0: brighter when looking towards the light. 0 = the same from all sides. | 0-0.6 for visible shafts from the side; 0.85 for a glow around the window |
+| Sky reach | `mediumDistance` | How far haze goes along rays that end in the sky. 0 = none. | 0 indoors; outdoors the depth of the scene |
+| Clouds %, density | `cloudCover`, `cloudDensity` | Cumulus clouds: how much of the sky, how thick. 0 % = none. | 10-25 %, density 1; from 50 % overcast |
+| Base, top, puff size (m) | `cloudBase`, `cloudTop`, `cloudSize` | Heights and size of the clouds in metres. | 1200, 3000, 1500 |
+| Seed | `cloudSeed` | Another arrangement of the clouds. | Any |
 
 ---
 
@@ -447,6 +517,11 @@ Create a **Skylight**; with GI on its colour and multiplier light the scene from
 5. **Emission** colour/strength makes it glow (with GI on it lights the scene).
 6. **Absorption** (with Transmission): the colour light fades to after the given distance. Leave it white for clear glass.
 7. **Anisotropy** (0–1) stretches highlights for brushed metal; they stretch along the object's U direction (UV channel of its maps, else channel 1). **rotation** turns the direction (90 = along V). Works with any roughness above 0; 0.6–0.9 suits brushed steel and aluminium.
+8. **Sheen** (0–1) adds the soft bright rim of velvet and cloth.
+9. **Clear coat** (0–1) and **coat rough** add a thin glossy layer on top: car paint, varnished wood.
+10. **SSS dist** makes light spread inside the material: wax, skin, soap, marble. It is the mean distance light travels inside, in scene units; the Base Color sets the colour. 0 = off. It needs a closed mesh and takes longer to render.
+11. **Dispersion** (with Transmission) splits light into colours: 0.044 for diamond.
+12. **Nest priority** is for glass, liquids and ice that touch; see *Drinks and liquids in glass* below.
 
 ### Normal maps in Standard materials
 Put Max's **Normal Bump** in the bump slot and the normal map inside it. Use Normal Bump's **Flip Green** for DirectX-style maps. The bump amount scales the effect.
@@ -461,6 +536,32 @@ Put Max's **Normal Bump** in the bump slot and the normal map inside it. Use Nor
 4. Ripples: a **Noise** map in a normal map or bump, stretched along the flow. Water with nothing below it reads as endlessly deep (dark).
 
 ![Water: GPU PBR Material with Transmission 1, IOR 1.33 and absorption (green-brown after 1 m) over a sloping riverbed. Left: shallow water near the camera is clear, deeper water fades. Right: the same through a camera with the Depth of Field effect, focused on the middle pole. The leaf cards on the left are 16 stacked 30%-opaque planes (stochastic opacity).](img/v2_absorb_dof.jpg)
+
+### Drinks and liquids in glass (nest priority)
+
+1. Give the glass, the liquid and the ice each their own **GPU PBR Material** with Transmission 1 and the right IOR (glass 1.5, water 1.33, ice 1.31).
+2. Let the objects **overlap a little**: push the liquid 0.5–1 mm into the glass wall. Don't leave a gap, and don't put the two surfaces exactly on top of each other.
+3. Set **nest priority**: glass 3, ice 2, water 1. Where two objects overlap, the higher number is what is really there.
+4. All of them need closed meshes. 0 turns it off.
+
+Ice nearly disappears in water, as it does in reality.
+
+### Clouds
+
+1. Use a **directional light** (or mr Sun) as the sun; the brightest one lights the clouds.
+2. Open **GPU Render: Realism** and set **Clouds %** to 10–25. At 50 the sky is nearly overcast.
+3. Check that the **system unit scale** is right: the cloud heights are in metres.
+4. Change **seed** for another sky. The clouds also show in mirrors and water, but cast no shadows on the ground.
+
+### Haze and sun shafts
+
+1. Turn on **Global illumination** and make sure the sun casts shadows.
+2. Set **Haze (/1000)**: 1–4 suits a room of 600 units (6 m in centimetres). It depends on distance, so a scene ten times larger needs a tenth of that.
+3. Indoors leave **sky reach** at 0, so the view through the window stays clear. Outdoors set it to the distance the haze should reach: a view 4000 units deep looks lightly hazy with sky reach 4000 and haze 0.1, and misty with a grey sky at 0.3.
+
+### Ocean
+
+Run `scripts/GPURender_Ocean.ms` (MAXScript → Run Script) to make an ocean mesh from wind speed and direction, choppiness, scale, seed and time. Give it the water material from *Water and tinted glass*.
 
 ### Depth of field
 
@@ -482,7 +583,7 @@ Thin surfaces glow when the sun is behind them. To get this:
 - **Standard material:** choose the **Translucent Shader** and set its **Translucent Clr**, or a map in its slot. The colour is used as it is, as in Max.
 - **GPU PBR Material:** a map in the **Translucency Map** button (next to the tint) replaces the tint, so the light coming through can vary across the surface (leaf veins, printed paper). 3D maps are not supported in this slot.
 
-Translucency is for thin, single-sided surfaces. For thick objects (wax, skin, marble) it only lights the back face, so it is not a substitute for subsurface scattering.
+Translucency is for thin, single-sided surfaces. For thick objects (wax, skin, marble) it only lights the back face, so use **SSS dist** in the GPU PBR Material for those.
 
 ### Instances and the scatter tool
 
@@ -622,7 +723,7 @@ Every render writes `%TEMP%\gpurender_log.txt`: each object, material and map an
 ### Common messages
 | Message | Meaning / fix |
 |---|---|
-| CPU (gpurender_cuda.dll not found) | Copy gpurender_cuda.dll next to gpurender.dlr. |
+| CPU (no gpurender_cuda*.dll found) | Copy the gpurender_cuda*.dll files next to gpurender.dlr. |
 | CPU (CUDA DLL is the wrong version) | The two files are from different builds; copy both from the same build. |
 | CPU (no CUDA device / driver too old) | Install an NVIDIA driver with CUDA 8 support. |
 | GPU failed, used CPU: … | The GPU hit an error (e.g. out of memory); the CPU finished the image. |

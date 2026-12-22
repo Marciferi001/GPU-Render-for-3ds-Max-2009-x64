@@ -1,4 +1,4 @@
-# GPU Render 2.0 for 3ds Max 2009 x64
+# GPU Render 2.1 for 3ds Max 2009 x64
 
 ![GPU Render: test scene with path-traced global illumination](docs/img/gi_1440p.jpg)
 
@@ -11,14 +11,16 @@ Full documentation: [`docs/GPU_Render_Documentation.md`](docs/GPU_Render_Documen
 | Part | Tools | Command | Output |
 |---|---|---|---|
 | Max plugin | Visual Studio 2005 SP1, 3ds Max 2009 SDK (`C:\SDK\maxsdk`) | `build.bat` (or `GPURender.sln`) | `build\gpurender.dlr` |
-| CUDA back end | CUDA 8.0, Visual Studio 2015 | `build_cuda.bat` | `build\gpurender_cuda.dll` |
+| CUDA 8 back end (Fermi .. Pascal) | CUDA 8.0, Visual Studio 2015 | `build_cuda.bat` | `build\gpurender_cuda8.dll` |
+| CUDA 11 back end (Kepler 3.5 .. Ampere) | CUDA 11.4, Visual Studio 2019 | `build_cuda11.bat` | `build\gpurender_cuda11.dll` |
+| CUDA 12 back end (Maxwell .. Blackwell) | CUDA 12.9, Visual Studio 2022 | `build_cuda12.bat` | `build\gpurender_cuda12.dll` |
 
-`build.bat install` also copies the plugin into Max's plugins folder. `make_release.bat [version]` then packages a release: `Release\GPURender-<version>.zip` with both binaries, the MAXScript tools, the documentation, the licence files, a README and SHA-256 checksums.
-Logs: `build.log`, `build_cuda.log`.
+`build.bat install` also copies the plugin into Max's plugins folder. `make_release.bat [version]` then packages a release: `Release\GPURender-<version>.zip` with the plugin and the back ends that were built, the MAXScript tools, the documentation, the licence files, a README and SHA-256 checksums.
+Logs: `build.log`, `build_cuda.log`, `build_cuda11.log`, `build_cuda12.log`. The plugin loads every back end it finds next to it and gives each GPU to the newest one with native code for it; only the CUDA 8 one is required.
 
 ## Install
 
-Close Max, copy **both** `gpurender.dlr` and `gpurender_cuda.dll` into
+Close Max, copy `gpurender.dlr` and the `gpurender_cuda*.dll` files into
 `3ds Max 2009\plugins`, start Max and choose **GPU Render** in Render Setup.
 
 ## Source layout
@@ -36,7 +38,7 @@ Close Max, copy **both** `gpurender.dlr` and `gpurender_cuda.dll` into
 | `mapeval.cpp/.h` | ShadeContext for evaluating Max maps outside a render |
 | `pbrmtl.cpp/.h` | GPU PBR Material plugin |
 | `gpurender.rc`, `resource.h`, `gpurender.def` | Dialogs, strings, exports |
-| `scripts/` | MAXScript tools, including the scatter tool (`GPURender_Scatter.ms`) |
+| `scripts/` | MAXScript tools, including the scatter tool (`GPURender_Scatter.ms`), the ocean generator (`GPURender_Ocean.ms`) and the material converter |
 | `tests/` | MAXScript test scenes, probes, test data and the image regression check (see `tests/README.md`) |
 | `docs/` | Documentation |
 

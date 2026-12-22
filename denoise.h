@@ -62,4 +62,21 @@ struct ElementPass
 };
 void ComputeElementPass(const RtScene& s, int width, int height, int aa, ElementPass& e);
 
+// Post effects on the finished linear rgba image (in place, alpha kept).
+// All off at their defaults; amounts are fractions of the light.
+struct PostFxSettings
+{
+    float bloom;        // share of the light spread into a soft halo (0 = off; ~0.03)
+    float bloomSize;    // scales the halo and streak lengths (1 = default)
+    float glare;        // share of the light spread into spikes (0 = off; ~0.02)
+    int   glareSpikes;  // number of spikes (2 = one streak; 4, 6, 8...)
+    float glareAngle;   // degrees
+    float chromatic;    // lateral chromatic aberration at the corners (0 = off; ~0.003)
+    float distortion;   // lens distortion at the corners (> 0 barrel, < 0 pincushion)
+    float grain;        // film grain amount (0 = off; ~0.1)
+    int   filmic;       // 1: filmic tone curve (only without a Max exposure control)
+    unsigned int seed;  // grain pattern
+};
+void PostEffects(float* rgba, int w, int h, const PostFxSettings& s);
+
 #endif

@@ -23,7 +23,12 @@ enum
     pbr_absorb_color, pbr_absorb_dist,     // absorption inside (water, tinted glass)
     pbr_transl, pbr_transl_color,          // translucency (leaves, paper, curtains)
     pbr_transl_map,
-    pbr_aniso, pbr_aniso_rot               // anisotropy (brushed metal)
+    pbr_aniso, pbr_aniso_rot,              // anisotropy (brushed metal)
+    pbr_sheen,                             // soft rim (velvet, cloth)
+    pbr_coat, pbr_coat_rough,              // clear coat (car paint, varnish)
+    pbr_sss_radius,                        // subsurface scattering distance (wax, skin, marble)
+    pbr_dispersion,                        // IOR spread red..blue (diamond, prisms)
+    pbr_priority                           // nesting priority of glass and liquids (0 = off)
 };
 
 // Sub-texmap slots (Material Editor / Track View order)

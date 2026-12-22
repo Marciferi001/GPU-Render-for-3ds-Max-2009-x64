@@ -24,6 +24,7 @@ public:
     // Cached values (Update)
     Color baseColor, emissionColor;
     float metallic, roughness, emissionStrength, opacity, transmission, ior;
+    float sheen, coat, coatRough, sssRadius;   // for the Scanline preview
     Texmap* maps[PBR_NUM_MAPS];
 
     PbrMtl(BOOL loading);
@@ -151,7 +152,7 @@ static ParamBlockDesc2 gPbrParamBlk(pbr_params, _T("params"), 0, &gPbrDesc,
         end,
     pbr_emission_strength, _T("emissionStrength"), TYPE_FLOAT, P_ANIMATABLE, IDS_PBR_P_EMITSTR,
         p_default, 1.0f,
-        p_range, 0.0f, 1000.0f,
+        p_range, 0.0f, 1000000.0f,
         p_ui, TYPE_SPINNER, EDITTYPE_FLOAT, IDC_PBR_EMIT_EDIT, IDC_PBR_EMIT_SPIN, 0.1f,
         end,
     pbr_emission_map, _T("emissionMap"), TYPE_TEXMAP, 0, IDS_PBR_P_EMITMAP,
@@ -217,6 +218,37 @@ static ParamBlockDesc2 gPbrParamBlk(pbr_params, _T("params"), 0, &gPbrDesc,
         p_range, -360.0f, 360.0f,
         p_ui, TYPE_SPINNER, EDITTYPE_FLOAT, IDC_PBR_ANROT_EDIT, IDC_PBR_ANROT_SPIN, 1.0f,
         end,
+    // GPU extras (0 = off).
+    pbr_sheen, _T("sheen"), TYPE_FLOAT, P_ANIMATABLE, IDS_PBR_P_SHEEN,
+        p_default, 0.0f,
+        p_range, 0.0f, 1.0f,
+        p_ui, TYPE_SPINNER, EDITTYPE_FLOAT, IDC_PBR_SHEEN_EDIT, IDC_PBR_SHEEN_SPIN, 0.01f,
+        end,
+    pbr_coat, _T("coat"), TYPE_FLOAT, P_ANIMATABLE, IDS_PBR_P_COAT,
+        p_default, 0.0f,
+        p_range, 0.0f, 1.0f,
+        p_ui, TYPE_SPINNER, EDITTYPE_FLOAT, IDC_PBR_COAT_EDIT, IDC_PBR_COAT_SPIN, 0.01f,
+        end,
+    pbr_coat_rough, _T("coatRoughness"), TYPE_FLOAT, P_ANIMATABLE, IDS_PBR_P_COATROUGH,
+        p_default, 0.0f,
+        p_range, 0.0f, 1.0f,
+        p_ui, TYPE_SPINNER, EDITTYPE_FLOAT, IDC_PBR_COATROUGHNESS_EDIT, IDC_PBR_COATROUGHNESS_SPIN, 0.01f,
+        end,
+    pbr_sss_radius, _T("sssRadius"), TYPE_FLOAT, P_ANIMATABLE, IDS_PBR_P_SSS,
+        p_default, 0.0f,
+        p_range, 0.0f, 100000.0f,
+        p_ui, TYPE_SPINNER, EDITTYPE_UNIVERSE, IDC_PBR_SSSRADIUS_EDIT, IDC_PBR_SSSRADIUS_SPIN, 0.1f,
+        end,
+    pbr_dispersion, _T("dispersion"), TYPE_FLOAT, P_ANIMATABLE, IDS_PBR_P_DISP,
+        p_default, 0.0f,
+        p_range, 0.0f, 0.5f,
+        p_ui, TYPE_SPINNER, EDITTYPE_FLOAT, IDC_PBR_DISPERSION_EDIT, IDC_PBR_DISPERSION_SPIN, 0.001f,
+        end,
+    pbr_priority, _T("priority"), TYPE_INT, 0, IDS_PBR_P_PRIO,
+        p_default, 0,
+        p_range, 0, 100,
+        p_ui, TYPE_SPINNER, EDITTYPE_INT, IDC_PBR_PRIO_EDIT, IDC_PBR_PRIO_SPIN, 1.0f,
+        end,
 
     end
 );
@@ -233,6 +265,7 @@ PbrMtl::PbrMtl(BOOL loading) : pblock(NULL)
     emissionColor = Color(0.0f, 0.0f, 0.0f);
     metallic = 0.0f; roughness = 0.5f; emissionStrength = 1.0f;
     opacity = 1.0f; transmission = 0.0f; ior = 1.5f;
+    sheen = 0.0f; coat = 0.0f; coatRough = 0.0f; sssRadius = 0.0f;
     for (int i = 0; i < PBR_NUM_MAPS; i++) maps[i] = NULL;
     if (!loading)
         Reset();
@@ -240,8 +273,15 @@ PbrMtl::PbrMtl(BOOL loading) : pblock(NULL)
 
 void PbrMtl::Reset()
 {
+    // Reset Map/Mtl to Default Settings: put the existing block's values
+    // back to their defaults and update the open rollup. Making a new block
+    // instead (MakeAutoParamBlocks) left the open rollup on the deleted
+    // block, and Max crashed (15 Dec, GTX 950M laptop).
     ivalid.SetEmpty();
-    gPbrDesc.MakeAutoParamBlocks(this);
+    for (int i = 0; i < PBR_NUM_MAPS; i++) maps[i] = NULL;
+    if (pblock) gPbrDesc.Reset(this, TRUE);
+    else gPbrDesc.MakeAutoParamBlocks(this);
+    NotifyChanged();
 }
 
 ParamDlg* PbrMtl::CreateParamDlg(HWND hwMtlEdit, IMtlParams* imp)
@@ -269,6 +309,10 @@ void PbrMtl::Update(TimeValue t, Interval& valid)
         pblock->GetValue(pbr_opacity, t, opacity, ivalid);
         pblock->GetValue(pbr_transmission, t, transmission, ivalid);
         pblock->GetValue(pbr_ior, t, ior, ivalid);
+        pblock->GetValue(pbr_sheen, t, sheen, ivalid);
+        pblock->GetValue(pbr_coat, t, coat, ivalid);
+        pblock->GetValue(pbr_coat_rough, t, coatRough, ivalid);
+        pblock->GetValue(pbr_sss_radius, t, sssRadius, ivalid);
         for (int i = 0; i < PBR_NUM_MAPS; i++)
         {
             maps[i] = pblock->GetTexmap(kMapParams[i], t);
@@ -389,15 +433,38 @@ void PbrMtl::Shade(ShadeContext& sc)
     float a2 = alpha * alpha;
     Color F0 = Color(0.04f, 0.04f, 0.04f) * (1.0f - metal) + base * metal;
     float trans = transmission * (1.0f - metal);
+    if (sssRadius > 0.0f) trans = 0.0f;     // subsurface: light comes back out, not through
     Color kd = base * ((1.0f - metal) * (1.0f - trans));
+    // Sheen, clear coat: the same formulas as GPU Render (rtMakeBsdf).
+    float g5 = 1.0f - ndv; g5 = g5 * g5 * g5 * g5 * g5;
+    if (sheen > 0.0f)
+    {
+        float g = 1.0f - ndv; g = g * g; g = g * g;
+        kd += (base * 0.5f + Color(0.5f, 0.5f, 0.5f)) * (sheen * g * (1.0f - metal));
+    }
+    float coatF = coat * (0.04f + 0.96f * g5), baseK = 1.0f - coatF;
+    float ca = coatRough * coatRough; if (ca < 0.002f) ca = 0.002f;
+    float ca2 = ca * ca;
+    // Subsurface stand-in: light wraps a little past the terminator.
+    float wrap = sssRadius > 0.0f ? 0.4f : 0.0f;
 
     Color diff(0.0f, 0.0f, 0.0f), spec(0.0f, 0.0f, 0.0f);
     for (int i = 0; i < sc.nLights; i++)
     {
         LightDesc* l = sc.Light(i);
         Color lc; Point3 L; float ndl, dc;
-        if (!l || !l->Illuminate(sc, N, lc, L, ndl, dc) || ndl <= 0.0f) continue;
-        diff += lc * ndl;
+        if (!l) continue;
+        const float wn = 1.0f / ((1.0f + wrap) * (1.0f + wrap));
+        if (!l->Illuminate(sc, N, lc, L, ndl, dc) || ndl <= 0.0f)
+        {
+            // Max's lights give nothing past the terminator: ask with the
+            // normal turned round, or the wrapped light would stop in a hard line.
+            Point3 B = -N;
+            if (wrap > 0.0f && l->Illuminate(sc, B, lc, L, ndl, dc) && ndl > 0.0f && ndl < wrap)
+                diff += lc * ((wrap - ndl) * wn);
+            continue;
+        }
+        diff += lc * ((ndl + wrap) * wn);
         Point3 H = Normalize(L + V);
         float ndh = DotProd(N, H), vdh = DotProd(V, H);
         if (ndh <= 0.0f) continue;
@@ -407,14 +474,23 @@ void PbrMtl::Shade(ShadeContext& sc)
         float G = (ndv / (ndv * (1.0f - k) + k)) * (ndl / (ndl * (1.0f - k) + k));
         float f = 1.0f - (vdh < 0.0f ? 0.0f : vdh); f = f * f * f * f * f;
         Color F = F0 + (Color(1.0f, 1.0f, 1.0f) - F0) * f;
-        spec += F * lc * (D * G / (4.0f * ndv * ndl) * ndl * 3.14159265f);
+        spec += F * lc * (D * G / (4.0f * ndv * ndl) * ndl * 3.14159265f * baseK);
+        if (coat > 0.0f)
+        {
+            float cd = ndh * ndh * (ca2 - 1.0f) + 1.0f, ck = ca * 0.5f;
+            float cD = ca2 / (3.14159265f * cd * cd);
+            float cG = (ndv / (ndv * (1.0f - ck) + ck)) * (ndl / (ndl * (1.0f - ck) + ck));
+            spec += lc * (coat * (0.04f + 0.96f * f) * cD * cG / (4.0f * ndv) * 3.14159265f);
+        }
     }
 
     // Stand-in for reflections in the preview: a soft grey environment,
     // dimmed by roughness (GPU Render traces the real reflections).
     float fv = 1.0f - ndv; fv = fv * fv * fv * fv * fv;
     Color Fv = F0 + (Color(1.0f, 1.0f, 1.0f) - F0) * fv;
-    Color env = Fv * (0.35f * (1.0f - 0.7f * rough));
+    Color env = Fv * (0.35f * (1.0f - 0.7f * rough) * baseK);
+    float cenv = coatF * 0.35f * (1.0f - 0.7f * coatRough);
+    env += Color(cenv, cenv, cenv);
 
     Color emit = emissionColor * emissionStrength;
     if (sc.doMaps && maps[PBR_MAP_EMISSION])
@@ -423,7 +499,7 @@ void PbrMtl::Shade(ShadeContext& sc)
         emit = (Color(c.r, c.g, c.b) + emissionColor * (1.0f - Clamp01(c.a))) * emissionStrength;
     }
 
-    Color c = kd * (diff + sc.ambientLight) + spec + env + emit;
+    Color c = kd * (diff + sc.ambientLight) * baseK + spec + env + emit;
     float t = (1.0f - op) + op * trans;
     sc.out.c = c * op;
     sc.out.t = Color(t, t, t);

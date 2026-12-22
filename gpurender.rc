@@ -8,9 +8,10 @@ IDD_GPURENDER_PANEL DIALOGEX 0, 0, 217, 410
 STYLE DS_SETFONT | WS_CHILD | WS_VISIBLE
 FONT 8, "MS Sans Serif"
 BEGIN
-    LTEXT   "GPU Render 2.0", IDC_STATIC, 7, 6, 203, 10
+    LTEXT   "GPU Render 2.1", IDC_STATIC, 7, 6, 203, 10
     LTEXT   "Ray tracing, path tracing, denoiser", IDC_STATIC, 7, 18, 203, 10
-    LTEXT   "", IDC_DEVICE, 7, 32, 203, 10
+    LTEXT   "", IDC_DEVICE, 7, 32, 158, 10
+    PUSHBUTTON "GPUs...", IDC_GPUS, 168, 30, 42, 12
     CONTROL "Render on CPU (for comparison)", IDC_FORCE_CPU, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 7, 45, 203, 10
     LTEXT   "Antialiasing (samples per side):", IDC_STATIC, 7, 62, 120, 10
     CONTROL "", IDC_AA_EDIT, "CustEdit", WS_TABSTOP, 140, 60, 30, 10
@@ -68,7 +69,81 @@ BEGIN
     LTEXT   "Nothing rendered yet.", IDC_INFO, 7, 350, 203, 56
 END
 
-IDD_PBR_PANEL DIALOGEX 0, 0, 217, 198
+IDD_REALISM_PANEL DIALOGEX 0, 0, 217, 262
+STYLE DS_SETFONT | WS_CHILD | WS_VISIBLE
+FONT 8, "MS Sans Serif"
+BEGIN
+    LTEXT   "Image", IDC_STATIC, 7, 6, 203, 10
+    CONTROL "Filmic highlights (when no exposure control is set)", IDC_R_FILMIC, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 12, 18, 200, 10
+    LTEXT   "Bloom %:", IDC_STATIC, 12, 32, 58, 10
+    CONTROL "", IDC_R_BLOOM_EDIT, "CustEdit", WS_TABSTOP, 70, 31, 34, 10
+    CONTROL "", IDC_R_BLOOM_SPIN, "SpinnerControl", 0x0, 105, 31, 7, 10
+    LTEXT   "size:", IDC_STATIC, 118, 32, 46, 10
+    CONTROL "", IDC_R_BLSIZE_EDIT, "CustEdit", WS_TABSTOP, 164, 31, 34, 10
+    CONTROL "", IDC_R_BLSIZE_SPIN, "SpinnerControl", 0x0, 199, 31, 7, 10
+    LTEXT   "Glare %:", IDC_STATIC, 12, 46, 58, 10
+    CONTROL "", IDC_R_GLARE_EDIT, "CustEdit", WS_TABSTOP, 70, 45, 34, 10
+    CONTROL "", IDC_R_GLARE_SPIN, "SpinnerControl", 0x0, 105, 45, 7, 10
+    LTEXT   "spikes:", IDC_STATIC, 118, 46, 46, 10
+    CONTROL "", IDC_R_GLSPIKE_EDIT, "CustEdit", WS_TABSTOP, 164, 45, 34, 10
+    CONTROL "", IDC_R_GLSPIKE_SPIN, "SpinnerControl", 0x0, 199, 45, 7, 10
+    LTEXT   "Glare angle:", IDC_STATIC, 12, 60, 58, 10
+    CONTROL "", IDC_R_GLANG_EDIT, "CustEdit", WS_TABSTOP, 70, 59, 34, 10
+    CONTROL "", IDC_R_GLANG_SPIN, "SpinnerControl", 0x0, 105, 59, 7, 10
+    LTEXT   "grain %:", IDC_STATIC, 118, 60, 46, 10
+    CONTROL "", IDC_R_GRAIN_EDIT, "CustEdit", WS_TABSTOP, 164, 59, 34, 10
+    CONTROL "", IDC_R_GRAIN_SPIN, "SpinnerControl", 0x0, 199, 59, 7, 10
+    LTEXT   "Colour fringe %:", IDC_STATIC, 12, 74, 58, 10
+    CONTROL "", IDC_R_CHROM_EDIT, "CustEdit", WS_TABSTOP, 70, 73, 34, 10
+    CONTROL "", IDC_R_CHROM_SPIN, "SpinnerControl", 0x0, 105, 73, 7, 10
+    LTEXT   "distort %:", IDC_STATIC, 118, 74, 46, 10
+    CONTROL "", IDC_R_DISTORT_EDIT, "CustEdit", WS_TABSTOP, 164, 73, 34, 10
+    CONTROL "", IDC_R_DISTORT_SPIN, "SpinnerControl", 0x0, 199, 73, 7, 10
+    LTEXT   "Light", IDC_STATIC, 7, 91, 203, 10
+    CONTROL "Low-noise sampling", IDC_R_LDS, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 12, 103, 200, 10
+    CONTROL "Firefly clamp on bounce light only (keeps highlights)", IDC_R_CLAMPI, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 12, 116, 200, 10
+    CONTROL "Caustics (glass and mirrors focus light)", IDC_R_CAUST, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 12, 129, 200, 10
+    LTEXT   "Max bounces:", IDC_STATIC, 12, 143, 58, 10
+    CONTROL "", IDC_R_MAXB_EDIT, "CustEdit", WS_TABSTOP, 70, 142, 34, 10
+    CONTROL "", IDC_R_MAXB_SPIN, "SpinnerControl", 0x0, 105, 142, 7, 10
+    LTEXT   "fade dist:", IDC_STATIC, 118, 143, 46, 10
+    CONTROL "", IDC_R_AERIAL_EDIT, "CustEdit", WS_TABSTOP, 164, 142, 34, 10
+    CONTROL "", IDC_R_AERIAL_SPIN, "SpinnerControl", 0x0, 199, 142, 7, 10
+    LTEXT   "Haze (needs global illumination)", IDC_STATIC, 7, 160, 203, 10
+    LTEXT   "Haze (/1000):", IDC_STATIC, 12, 173, 58, 10
+    CONTROL "", IDC_R_HAZE_EDIT, "CustEdit", WS_TABSTOP, 70, 172, 34, 10
+    CONTROL "", IDC_R_HAZE_SPIN, "SpinnerControl", 0x0, 105, 172, 7, 10
+    LTEXT   "brightness:", IDC_STATIC, 118, 173, 46, 10
+    CONTROL "", IDC_R_HAZEALB_EDIT, "CustEdit", WS_TABSTOP, 164, 172, 34, 10
+    CONTROL "", IDC_R_HAZEALB_SPIN, "SpinnerControl", 0x0, 199, 172, 7, 10
+    LTEXT   "Haze forward:", IDC_STATIC, 12, 187, 58, 10
+    CONTROL "", IDC_R_HAZEG_EDIT, "CustEdit", WS_TABSTOP, 70, 186, 34, 10
+    CONTROL "", IDC_R_HAZEG_SPIN, "SpinnerControl", 0x0, 105, 186, 7, 10
+    LTEXT   "sky reach:", IDC_STATIC, 118, 187, 46, 10
+    CONTROL "", IDC_R_HAZED_EDIT, "CustEdit", WS_TABSTOP, 164, 186, 34, 10
+    CONTROL "", IDC_R_HAZED_SPIN, "SpinnerControl", 0x0, 199, 186, 7, 10
+    LTEXT   "Clouds in the sky (0 % = none)", IDC_STATIC, 7, 204, 203, 10
+    LTEXT   "Clouds %:", IDC_STATIC, 12, 217, 58, 10
+    CONTROL "", IDC_R_CCOVER_EDIT, "CustEdit", WS_TABSTOP, 70, 216, 34, 10
+    CONTROL "", IDC_R_CCOVER_SPIN, "SpinnerControl", 0x0, 105, 216, 7, 10
+    LTEXT   "density:", IDC_STATIC, 118, 217, 46, 10
+    CONTROL "", IDC_R_CDENS_EDIT, "CustEdit", WS_TABSTOP, 164, 216, 34, 10
+    CONTROL "", IDC_R_CDENS_SPIN, "SpinnerControl", 0x0, 199, 216, 7, 10
+    LTEXT   "Base (m):", IDC_STATIC, 12, 231, 58, 10
+    CONTROL "", IDC_R_CBASE_EDIT, "CustEdit", WS_TABSTOP, 70, 230, 34, 10
+    CONTROL "", IDC_R_CBASE_SPIN, "SpinnerControl", 0x0, 105, 230, 7, 10
+    LTEXT   "top (m):", IDC_STATIC, 118, 231, 46, 10
+    CONTROL "", IDC_R_CTOP_EDIT, "CustEdit", WS_TABSTOP, 164, 230, 34, 10
+    CONTROL "", IDC_R_CTOP_SPIN, "SpinnerControl", 0x0, 199, 230, 7, 10
+    LTEXT   "Puff size (m):", IDC_STATIC, 12, 245, 58, 10
+    CONTROL "", IDC_R_CSIZE_EDIT, "CustEdit", WS_TABSTOP, 70, 244, 34, 10
+    CONTROL "", IDC_R_CSIZE_SPIN, "SpinnerControl", 0x0, 105, 244, 7, 10
+    LTEXT   "seed:", IDC_STATIC, 118, 245, 46, 10
+    CONTROL "", IDC_R_CSEED_EDIT, "CustEdit", WS_TABSTOP, 164, 244, 34, 10
+    CONTROL "", IDC_R_CSEED_SPIN, "SpinnerControl", 0x0, 199, 244, 7, 10
+END
+
+IDD_PBR_PANEL DIALOGEX 0, 0, 217, 246
 STYLE DS_SETFONT | WS_CHILD | WS_VISIBLE
 FONT 8, "MS Sans Serif"
 BEGIN
@@ -130,7 +205,25 @@ BEGIN
     CONTROL "", IDC_PBR_ANROT_EDIT, "CustEdit", WS_TABSTOP, 160, 165, 32, 10
     CONTROL "", IDC_PBR_ANROT_SPIN, "SpinnerControl", 0x0, 193, 165, 7, 10
 
-    LTEXT   "Rendered by GPU Render; the Material Editor shows a preview.", IDC_STATIC, 7, 182, 203, 10
+    LTEXT   "Sheen:", IDC_STATIC, 7, 181, 45, 10
+    CONTROL "", IDC_PBR_SHEEN_EDIT, "CustEdit", WS_TABSTOP, 53, 181, 32, 10
+    CONTROL "", IDC_PBR_SHEEN_SPIN, "SpinnerControl", 0x0, 86, 181, 7, 10
+    LTEXT   "SSS dist:", IDC_STATIC, 112, 181, 45, 10
+    CONTROL "", IDC_PBR_SSSRADIUS_EDIT, "CustEdit", WS_TABSTOP, 158, 181, 32, 10
+    CONTROL "", IDC_PBR_SSSRADIUS_SPIN, "SpinnerControl", 0x0, 191, 181, 7, 10
+    LTEXT   "Clear coat:", IDC_STATIC, 7, 197, 45, 10
+    CONTROL "", IDC_PBR_COAT_EDIT, "CustEdit", WS_TABSTOP, 53, 197, 32, 10
+    CONTROL "", IDC_PBR_COAT_SPIN, "SpinnerControl", 0x0, 86, 197, 7, 10
+    LTEXT   "coat rough:", IDC_STATIC, 112, 197, 45, 10
+    CONTROL "", IDC_PBR_COATROUGHNESS_EDIT, "CustEdit", WS_TABSTOP, 158, 197, 32, 10
+    CONTROL "", IDC_PBR_COATROUGHNESS_SPIN, "SpinnerControl", 0x0, 191, 197, 7, 10
+    LTEXT   "Dispersion:", IDC_STATIC, 7, 213, 45, 10
+    CONTROL "", IDC_PBR_DISPERSION_EDIT, "CustEdit", WS_TABSTOP, 53, 213, 32, 10
+    CONTROL "", IDC_PBR_DISPERSION_SPIN, "SpinnerControl", 0x0, 86, 213, 7, 10
+    LTEXT   "nest priority:", IDC_STATIC, 112, 213, 45, 10
+    CONTROL "", IDC_PBR_PRIO_EDIT, "CustEdit", WS_TABSTOP, 158, 213, 32, 10
+    CONTROL "", IDC_PBR_PRIO_SPIN, "SpinnerControl", 0x0, 191, 213, 7, 10
+    LTEXT   "Rendered by GPU Render; the Material Editor shows a preview.", IDC_STATIC, 7, 230, 203, 10
 END
 
 STRINGTABLE
@@ -163,4 +256,10 @@ BEGIN
     IDS_PBR_P_TRLMAP    "Translucency Map"
     IDS_PBR_P_ANISO     "Anisotropy"
     IDS_PBR_P_ANISOROT  "Anisotropy Rotation"
+    IDS_PBR_P_SHEEN     "Sheen"
+    IDS_PBR_P_COAT      "Clear Coat"
+    IDS_PBR_P_COATROUGH "Clear Coat Roughness"
+    IDS_PBR_P_SSS       "Subsurface Distance"
+    IDS_PBR_P_DISP      "Dispersion"
+    IDS_PBR_P_PRIO      "Nesting Priority"
 END
