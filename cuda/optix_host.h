@@ -18,6 +18,17 @@
 #include <string>
 #include <stddef.h>
 #include "build/optix_programs_ptx.h"      // grOptixPtx (bin2c of optix_programs.ptx)
+#include "build/optix_path_ptx.h"          // grOptixPathPtx (optix_path.ptx)
+
+struct GrPathHead                          // = optix_path.cu
+{
+    OptixTraversableHandle handle;
+    const int* triBase;
+    const int* triMap;
+    const void* scene;
+    const void* pass;
+    int opaque;
+};
 
 struct GrOptixHit { float t, u, v; int tri, inst; float time; };
 static_assert(sizeof(GrOptixHit) == sizeof(RtHit), "GrOptixHit must match RtHit");
@@ -51,14 +62,28 @@ struct GrOptix
     GrOptixParams* dParams;
     GrOptixParams params;
     std::string error;
+    // The path tracer as an OptiX program (InitPath, Path); [0] every feature, [1] simple.
+    OptixModule pathModule;
+    OptixPipeline pathPipe[2];
+    std::vector<OptixProgramGroup> pathGroups;
+    OptixShaderBindingTable pathSbt[2];
+    GrPathHead head;
+    GrPathHead* dHead;
+    PassParams* dPass;
 
-    GrOptix() : ctx(0), module(0), pgRaygen(0), pgMiss(0), pgHit(0), pipeline(0), ias(0), dParams(NULL)
+    GrOptix() : pathModule(0), dHead(NULL), dPass(NULL), ctx(0), module(0), pgRaygen(0), pgMiss(0), pgHit(0), pipeline(0), ias(0), dParams(NULL)
     {
         memset(&sbt, 0, sizeof(sbt));
         memset(&params, 0, sizeof(params));
+        memset(pathSbt, 0, sizeof(pathSbt));
+        memset(&head, 0, sizeof(head));
+        pathPipe[0] = pathPipe[1] = 0;
     }
     ~GrOptix()
     {
+        for (int k = 0; k < 2; k++) if (pathPipe[k]) optixPipelineDestroy(pathPipe[k]);
+        for (size_t i = 0; i < pathGroups.size(); i++) optixProgramGroupDestroy(pathGroups[i]);
+        if (pathModule) optixModuleDestroy(pathModule);
         if (pipeline) optixPipelineDestroy(pipeline);
         if (pgRaygen) optixProgramGroupDestroy(pgRaygen);
         if (pgMiss) optixProgramGroupDestroy(pgMiss);
@@ -281,6 +306,101 @@ struct GrOptix
         params.offD = (int)(offsetof(WfRay, t) + offsetof(RtRayTask, d));
         params.offTime = (int)offsetof(WfRay, time);
         return true;
+    }
+
+    // After Init: gets the path tracer ready. ds: the scene in GPU memory, h:
+    // the same with its arrays on the host. False: use the CUDA programs.
+    bool InitPath(const RtScene& ds, const RtScene& h)
+    {
+        for (int i = 0; i < h.numProcOps; i++)
+            if (h.procOps[i].op == RT_OP_AO) return false;          // traces rays inside a map
+        head.opaque = 1;
+        for (int i = 0; i < h.numMaterials; i++)
+            if (!rtIsOpaque(h.materials[i]) || h.materials[i].noShadow) head.opaque = 0;
+
+        OptixModuleCompileOptions mo;
+        memset(&mo, 0, sizeof(mo));
+        mo.optLevel = OPTIX_COMPILE_OPTIMIZATION_DEFAULT;
+        mo.debugLevel = OPTIX_COMPILE_DEBUG_LEVEL_NONE;
+        OptixPipelineCompileOptions po;
+        memset(&po, 0, sizeof(po));
+        po.traversableGraphFlags = OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_SINGLE_LEVEL_INSTANCING;
+        po.numPayloadValues = 5;
+        po.numAttributeValues = 2;
+        po.exceptionFlags = OPTIX_EXCEPTION_FLAG_NONE;
+        po.pipelineLaunchParamsVariableName = "params";
+        po.usesPrimitiveTypeFlags = (unsigned int)OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE;
+        char log[2048];
+        size_t logLen = sizeof(log);
+        if (!Ok(optixModuleCreate(ctx, &mo, &po, (const char*)grOptixPathPtx, strlen((const char*)grOptixPathPtx), log, &logLen, &pathModule),
+                "optixModuleCreate (path)")) return false;
+
+        // 0, 1: ray generation (all features, simple); 2, 3: miss (hit search, shadow); 4: hit.
+        static const char* names[5] = { "__raygen__path0", "__raygen__path2", "__miss__path", "__miss__shadow", "__closesthit__path" };
+        OptixProgramGroupOptions go;
+        memset(&go, 0, sizeof(go));
+        for (int k = 0; k < 5; k++)
+        {
+            OptixProgramGroupDesc d;
+            memset(&d, 0, sizeof(d));
+            if (k < 2) { d.kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN; d.raygen.module = pathModule; d.raygen.entryFunctionName = names[k]; }
+            else if (k < 4) { d.kind = OPTIX_PROGRAM_GROUP_KIND_MISS; d.miss.module = pathModule; d.miss.entryFunctionName = names[k]; }
+            else { d.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP; d.hitgroup.moduleCH = pathModule; d.hitgroup.entryFunctionNameCH = names[k]; }
+            OptixProgramGroup g = 0;
+            logLen = sizeof(log);
+            if (!Ok(optixProgramGroupCreate(ctx, &d, 1, &go, log, &logLen, &g), "optixProgramGroupCreate (path)")) return false;
+            pathGroups.push_back(g);
+        }
+        GrSbtRecord<int> rec[5];
+        memset(rec, 0, sizeof(rec));
+        for (int k = 0; k < 5; k++) optixSbtRecordPackHeader(pathGroups[k], &rec[k]);
+        GrSbtRecord<int>* dRec = Put(rec, 5);
+        dHead = (GrPathHead*)Alloc(sizeof(GrPathHead));
+        dPass = (PassParams*)Alloc(sizeof(PassParams));
+        head.scene = Put(&ds, 1);
+        head.pass = dPass;
+        head.handle = params.handle; head.triBase = params.triBase; head.triMap = params.triMap;
+        if (!dRec || !dHead || !dPass || !head.scene) { error = "out of GPU memory (OptiX)"; return false; }
+        for (int k = 0; k < 2; k++)
+        {
+            OptixProgramGroup g[4] = { pathGroups[k], pathGroups[2], pathGroups[3], pathGroups[4] };
+            OptixPipelineLinkOptions lo;
+            memset(&lo, 0, sizeof(lo));
+            lo.maxTraceDepth = 1;
+            logLen = sizeof(log);
+            if (!Ok(optixPipelineCreate(ctx, &po, &lo, g, 4, log, &logLen, &pathPipe[k]), "optixPipelineCreate (path)")) return false;
+            unsigned int css = 0, hit = 0;
+            for (int i = 0; i < 4; i++)
+            {
+                OptixStackSizes ss;
+                memset(&ss, 0, sizeof(ss));
+                if (!Ok(optixProgramGroupGetStackSize(g[i], &ss, pathPipe[k]), "optixProgramGroupGetStackSize")) return false;
+                css += ss.cssRG;
+                if (ss.cssMS > hit) hit = ss.cssMS;
+                if (ss.cssCH > hit) hit = ss.cssCH;
+            }
+            if (!Ok(optixPipelineSetStackSize(pathPipe[k], 0, 0, css + hit, 2), "optixPipelineSetStackSize (path)")) return false;
+            OptixShaderBindingTable& t = pathSbt[k];
+            t.raygenRecord = (CUdeviceptr)&dRec[k];
+            t.missRecordBase = (CUdeviceptr)&dRec[2];
+            t.missRecordStrideInBytes = sizeof(GrSbtRecord<int>);
+            t.missRecordCount = 2;
+            t.hitgroupRecordBase = (CUdeviceptr)&dRec[4];
+            t.hitgroupRecordStrideInBytes = sizeof(GrSbtRecord<int>);
+            t.hitgroupRecordCount = 1;
+        }
+        return true;
+    }
+
+    // One pass over a segment (AdaptivePass) on the RT cores.
+    cudaError_t Path(const PassParams& p, int level)
+    {
+        cudaMemcpy(dPass, &p, sizeof(p), cudaMemcpyHostToDevice);
+        cudaMemcpy(dHead, &head, sizeof(head), cudaMemcpyHostToDevice);
+        const int k = level >= 2 ? 1 : 0;
+        OptixResult r = optixLaunch(pathPipe[k], 0, (CUdeviceptr)dHead, sizeof(GrPathHead), &pathSbt[k],
+                                    (unsigned int)p.width, (unsigned int)p.nrows, 1);
+        return r == OPTIX_SUCCESS ? cudaGetLastError() : cudaErrorLaunchFailure;
     }
 
     // WfExtend on the RT cores: closest hits of queue 'cur' (n rays).

@@ -28,7 +28,10 @@ enum
     pbr_coat, pbr_coat_rough,              // clear coat (car paint, varnish)
     pbr_sss_radius,                        // subsurface scattering distance (wax, skin, marble)
     pbr_dispersion,                        // IOR spread red..blue (diamond, prisms)
-    pbr_priority                           // nesting priority of glass and liquids (0 = off)
+    pbr_priority,                          // nesting priority of glass and liquids (0 = off)
+    pbr_flakes, pbr_flake_size,            // metal flakes (car paint)
+    pbr_film, pbr_film_vary,               // thin film in nanometres (soap bubbles, oil)
+    pbr_hair                               // hair shading: 1 soft, 2 realistic
 };
 
 // Sub-texmap slots (Material Editor / Track View order)

@@ -1203,6 +1203,7 @@ void RtSceneData::BuildBVH()
         instances.swap(i2);
     }
 
+    sceneMin = smin; sceneMax = smax;
     if (smax.x >= smin.x)
     {
         float diag = rtLength(smax - smin);
@@ -1275,6 +1276,7 @@ static void CompactNodes(const std::vector<RtBVHNode>& in, std::vector<RtCNode>&
 RtScene RtSceneData::View() const
 {
     RtScene s;
+    memset((void*)&s, 0, sizeof(s));       // no random bytes between the fields (grSceneKey)
     s.tris       = tris.empty() ? 0 : &tris[0];
     s.shade      = shade.empty() ? 0 : &shade[0];
     s.uvs        = uvs.empty() ? 0 : &uvs[0];
@@ -1314,6 +1316,8 @@ RtScene RtSceneData::View() const
     s.numTlas    = (int)ctlas.size();
     s.motions    = motions.empty() ? 0 : &motions[0];
     s.numMotions = (int)motions.size();
+    s.matExtra    = matExtra.empty() ? 0 : &matExtra[0];
+    s.numMatExtra = (int)matExtra.size();
     s.motionBlur = motionBlur;
     s.deformTris = deformTris.empty() ? 0 : &deformTris[0];
     s.numDeformTris = (int)deformTris.size();
@@ -1331,9 +1335,23 @@ RtScene RtSceneData::View() const
     s.cloudCover = cloudCover; s.cloudBase = cloudBase; s.cloudTop = cloudTop; s.cloudSize = cloudSize;
     s.cloudDensity = cloudDensity; s.cloudMetres = cloudMetres; s.cloudOffset = cloudOffset;
     s.cloudSunDir = cloudSunDir; s.cloudSunCol = cloudSunCol;
-    s.numFogs = 0;
-    for (size_t i = 0; i < fogs.size() && i < RT_MAX_FOGS; i++)
-        s.fogs[s.numFogs++] = fogs[i];
+    s.volumes = volumes.empty() ? 0 : &volumes[0];
+    s.numVolumes = (int)volumes.size();
+    s.volData = volData.empty() ? 0 : &volData[0];
+    s.numVolData = (int)volData.size();
+    s.lightTree = lightTree.empty() ? 0 : &lightTree[0];
+    s.numLightTree = (int)lightTree.size();
+    s.lightMask = lightMask.empty() ? 0 : &lightMask[0];
+    s.numLightMask = (int)lightMask.size();
+    s.extra = extra; s.velScale = velScale;
+    s.numAov = lightGroups > 0 ? RT_AOV_GROUPS + lightGroups : (extra ? RT_AOV_EXTRA + 1 : RT_AOV_COUNT);
+    s.inkWidth = inkWidth; s.inkColor = inkColor; s.inkCos = inkCos; s.fireLit = fireLit;
+    s.lightDistant = lightDistant.empty() ? 0 : &lightDistant[0];
+    s.numLightDistant = lightTree.empty() ? 0 : (int)lightDistant.size();
+    s.fogs = fogs.empty() ? 0 : &fogs[0];
+    s.numFogs = (int)(fogs.size() < RT_MAX_FOGS ? fogs.size() : RT_MAX_FOGS);
+    s.firePts = firePts.empty() ? 0 : &firePts[0];
+    s.numFirePts = (int)firePts.size();
     s.emitTris   = emitTris.empty() ? 0 : &emitTris[0];
     s.emitCdf    = emitCdf.empty() ? 0 : &emitCdf[0];
     s.numEmit    = (int)emitTris.size();
@@ -1794,6 +1812,7 @@ size_t RtSceneData::GpuBytes() const
     b += (nodes.empty() ? (tris.size() + meshTris.size()) / 2 : nodes.size()) * sizeof(RtCNode);
     b += instances.size() * sizeof(RtInstance) + (tlas.empty() ? instances.size() : tlas.size()) * sizeof(RtCNode);
     b += motions.size() * sizeof(RtInstMotion);
+    b += matExtra.size() * sizeof(RtMatExtra);
     b += (deformTris.size() + meshTrisClose.size()) * sizeof(RtTri);
     b += materials.size() * sizeof(RtMaterial) + lights.size() * sizeof(RtLight);
     b += procOps.size() * sizeof(RtProcOp) + objects.size() * sizeof(RtObject);
@@ -1802,7 +1821,420 @@ size_t RtSceneData::GpuBytes() const
     b += envTexels.size() * sizeof(float);
     b += photons.size() * sizeof(RtPhoton) + photonCells.size() * sizeof(int);
     b += (envMarginal.size() + envConditional.size()) * sizeof(float);
+    b += volData.size() + volumes.size() * sizeof(RtVolume) + lightTree.size() * sizeof(RtLightNode);
     return b;
+}
+
+//---------------------------------------------------------------------
+// Voxel volumes
+//---------------------------------------------------------------------
+bool RtSceneData::AddVolume(RtVolume v, const std::vector<unsigned char>& voxels, int nx, int ny, int nz)
+{
+    if (nx < 1 || ny < 1 || nz < 1 || voxels.size() != (size_t)nx * ny * nz * 2) return false;
+    v.nx = nx; v.ny = ny; v.nz = nz;
+    v.bx = (nx + 7) / 8; v.by = (ny + 7) / 8; v.bz = (nz + 7) / 8;
+    const size_t blocks = (size_t)v.bx * v.by * v.bz * 2;
+    if (volData.size() + voxels.size() + blocks > 0x7fff0000u) return false;
+    v.dataOffset = (int)volData.size();
+    v.blockOffset = (int)(volData.size() + voxels.size());
+    volData.insert(volData.end(), voxels.begin(), voxels.end());
+    volData.resize(volData.size() + blocks, 0);
+    unsigned char* b = &volData[v.blockOffset];
+    const unsigned char* c = &voxels[0];
+    for (int k = 0; k < nz; k++)
+        for (int j = 0; j < ny; j++)
+            for (int i = 0; i < nx; i++, c += 2)
+            {
+                if (!c[0] && !c[1]) continue;
+                // Also the blocks next to the voxel: a sample can reach one over.
+                for (int bk = (k > 0 ? k - 1 : 0) / 8; bk <= (k + 1) / 8 && bk < v.bz; bk++)
+                    for (int bj = (j > 0 ? j - 1 : 0) / 8; bj <= (j + 1) / 8 && bj < v.by; bj++)
+                        for (int bi = (i > 0 ? i - 1 : 0) / 8; bi <= (i + 1) / 8 && bi < v.bx; bi++)
+                        {
+                            unsigned char* q = b + (((size_t)bk * v.by + bj) * v.bx + bi) * 2;
+                            if (c[0] > q[0]) q[0] = c[0];
+                            if (c[1] > q[1]) q[1] = c[1];
+                        }
+            }
+    volumes.push_back(v);
+    return true;
+}
+
+const char* RtReadGrv(const char* path, std::vector<unsigned char>& voxels, int n[3], float box[6])
+{
+    FILE* f = fopen(path, "rb");
+    if (!f) return "can't open the file";
+    char magic[4];
+    const char* err = NULL;
+    if (fread(magic, 4, 1, f) != 1 || memcmp(magic, "GRV1", 4) != 0) err = "not a GPU Render voxel file";
+    else if (fread(n, sizeof(int), 3, f) != 3 || fread(box, sizeof(float), 6, f) != 6) err = "the file is cut short";
+    else if (n[0] < 1 || n[1] < 1 || n[2] < 1 || n[0] > 2048 || n[1] > 2048 || n[2] > 2048
+             || (double)n[0] * n[1] * n[2] > 5e8 || !(box[3] > box[0]) || !(box[4] > box[1]) || !(box[5] > box[2]))
+        err = "bad size in the file";
+    // (Not a number, infinite: by the bits, /fp:fast compiles such comparisons away.)
+    for (int i = 0; i < 6 && !err; i++)
+    {
+        unsigned int u;
+        memcpy(&u, &box[i], 4);
+        if ((u & 0x7f800000u) == 0x7f800000u) err = "bad size in the file";
+    }
+    if (!err)
+    {
+        voxels.resize((size_t)n[0] * n[1] * n[2] * 2);
+        if (fread(&voxels[0], voxels.size(), 1, f) != 1) err = "the file is cut short";
+    }
+    fclose(f);
+    return err;
+}
+
+bool RtVoxelizePoints(const float* xyz, const float* radii, const float* heat, int n, float& voxel, int maxVoxels,
+                      std::vector<unsigned char>& voxels, int dim[3], float origin[3])
+{
+    if (n < 1 || voxel <= 0.0f) return false;
+    float lo[3] = { RT_INF, RT_INF, RT_INF }, hi[3] = { -RT_INF, -RT_INF, -RT_INF };
+    for (int i = 0; i < n; i++)
+        for (int a = 0; a < 3; a++)
+        {
+            float x = xyz[i * 3 + a], r = radii[i];
+            if (x - r < lo[a]) lo[a] = x - r;
+            if (x + r > hi[a]) hi[a] = x + r;
+        }
+    double vol = 1.0;
+    for (int a = 0; a < 3; a++)
+    {
+        if (!(hi[a] > lo[a]) || !(hi[a] - lo[a] < 1e20f)) return false;
+        vol *= (double)(hi[a] - lo[a]);
+    }
+    // At most maxVoxels, and at most 1024 along a side.
+    float need = (float)pow(vol / (maxVoxels > 1000 ? maxVoxels : 1000), 1.0 / 3.0);
+    if (voxel < need) voxel = need;
+    for (int a = 0; a < 3; a++) if (voxel < (hi[a] - lo[a]) / 1000.0f) voxel = (hi[a] - lo[a]) / 1000.0f;
+    for (int a = 0; a < 3; a++)
+    {
+        origin[a] = lo[a] - voxel;
+        dim[a] = (int)((hi[a] - lo[a]) / voxel) + 3;
+    }
+    const size_t cells = (size_t)dim[0] * dim[1] * dim[2];
+    std::vector<float> D(cells, 0.0f), H(heat ? cells : 0, 0.0f);
+    for (int i = 0; i < n; i++)
+    {
+        const float* p = xyz + i * 3;
+        // A ball smaller than a voxel keeps its amount of smoke.
+        float r = radii[i], amount = 1.0f;
+        if (r < voxel) { amount = r * r * r / (voxel * voxel * voxel); r = voxel; }
+        int a0[3], a1[3];
+        for (int a = 0; a < 3; a++)
+        {
+            a0[a] = (int)((p[a] - r - origin[a]) / voxel); if (a0[a] < 0) a0[a] = 0;
+            a1[a] = (int)((p[a] + r - origin[a]) / voxel); if (a1[a] >= dim[a]) a1[a] = dim[a] - 1;
+        }
+        for (int k = a0[2]; k <= a1[2]; k++)
+            for (int j = a0[1]; j <= a1[1]; j++)
+                for (int l = a0[0]; l <= a1[0]; l++)
+                {
+                    float x = origin[0] + (l + 0.5f) * voxel - p[0], y = origin[1] + (j + 0.5f) * voxel - p[1],
+                          z = origin[2] + (k + 0.5f) * voxel - p[2];
+                    float q = 1.0f - (x * x + y * y + z * z) / (r * r);
+                    if (q <= 0.0f) continue;
+                    size_t c = ((size_t)k * dim[1] + j) * dim[0] + l;
+                    D[c] += amount * q * q;
+                    if (heat && heat[i] * q > H[c]) H[c] = heat[i] * q;
+                }
+    }
+    voxels.resize(cells * 2);
+    for (size_t c = 0; c < cells; c++)
+    {
+        // Overlapping balls fill up smoothly: 1 - e^-density.
+        voxels[c * 2] = (unsigned char)(255.0f * (1.0f - expf(-D[c])) + 0.5f);
+        voxels[c * 2 + 1] = heat ? (unsigned char)(255.0f * rtClamp01(H[c]) + 0.5f) : 0;
+    }
+    return true;
+}
+
+//---------------------------------------------------------------------
+// Light tree
+//---------------------------------------------------------------------
+namespace {
+struct LightAxisLess
+{
+    const std::vector<RtLight>& l; int axis;
+    LightAxisLess(const std::vector<RtLight>& lights, int a) : l(lights), axis(a) {}
+    static float C(RtVec3 v, int a) { return a == 0 ? v.x : (a == 1 ? v.y : v.z); }
+    bool operator()(int a, int b) const
+    {
+        float x = C(l[a].pos, axis), y = C(l[b].pos, axis);
+        return x < y || (x == y && a < b);
+    }
+};
+}
+
+namespace {
+struct FireCell { RtVec3 pos; RtVec3 power; float w, extra; int b[3]; };   // extra: spread inside the cell, squared; b: its block
+struct FireCellLess
+{
+    int axis;
+    bool operator()(const FireCell& a, const FireCell& b) const
+    {
+        return axis == 0 ? a.pos.x < b.pos.x : (axis == 1 ? a.pos.y < b.pos.y : a.pos.z < b.pos.z);
+    }
+};
+// A range of cells as one light: power-weighted centre and radius.
+struct FireGroup
+{
+    size_t first, last;
+    RtVec3 mean, var, power;
+    float w;
+    void Sum(const std::vector<FireCell>& c)
+    {
+        mean = var = power = rtV(0.0f, 0.0f, 0.0f); w = 0.0f;
+        float ex = 0.0f;
+        for (size_t i = first; i < last; i++)
+        {
+            power = power + c[i].power; w += c[i].w; ex += c[i].extra * c[i].w;
+            mean = mean + c[i].pos * c[i].w;
+        }
+        float k = w > 0.0f ? 1.0f / w : 0.0f;
+        mean = mean * k; ex *= k;
+        for (size_t i = first; i < last; i++) { RtVec3 d = c[i].pos - mean; var = var + d * d * (c[i].w * k); }
+        var = var + rtV(ex, ex, ex);
+    }
+};
+}
+
+int RtSceneData::AddFireLights(float mult, bool mixer)
+{
+    std::vector<RtLight> add;
+    const float kPi = 3.14159265358979f;
+    RtLight L0;
+    memset((void*)&L0, 0, sizeof(L0));
+    L0.type = RT_LIGHT_OMNI; L0.shape = RT_SHAPE_SPHERE; L0.shadows = 1; L0.overshoot = 1;
+    L0.excl = L0.projTex = L0.group = -1; L0.shDens = 1.0f; L0.dir = rtV(0.0f, 0.0f, -1.0f);
+    L0.decay = 3; L0.decayRadius = 1.0f;
+    for (size_t k = 0; k < volumes.size(); k++)
+    {
+        const RtVolume& v = volumes[k];
+        if (v.fire <= 0.0f) continue;
+        // voxel -> world: the inverse of w2g.
+        const float* m = v.w2g;
+        float c00 = m[5] * m[10] - m[6] * m[9], c01 = m[6] * m[8] - m[4] * m[10], c02 = m[4] * m[9] - m[5] * m[8];
+        float det = m[0] * c00 + m[1] * c01 + m[2] * c02;
+        if (fabsf(det) < 1e-30f) continue;
+        float id = 1.0f / det;
+        RtVec3 gx = rtV(c00, c01, c02) * id;
+        RtVec3 gy = rtV(m[2] * m[9] - m[1] * m[10], m[0] * m[10] - m[2] * m[8], m[1] * m[8] - m[0] * m[9]) * id;
+        RtVec3 gz = rtV(m[1] * m[6] - m[2] * m[5], m[2] * m[4] - m[0] * m[6], m[0] * m[5] - m[1] * m[4]) * id;
+        RtVec3 tr = rtV(m[3], m[7], m[11]);
+        const float vol = fabsf(id);                       // of one voxel, in scene units
+        RtVec3 col[256];
+        for (int h = 0; h < 256; h++)
+            col[h] = rtFireColor(v.fireLow + (v.fireHigh - v.fireLow) * h / 255.0f) * (v.fire * h / 255.0f * vol);
+        std::vector<FireCell> cells;
+        for (int bz = 0; bz < v.bz; bz++)
+            for (int by = 0; by < v.by; by++)
+                for (int bx = 0; bx < v.bx; bx++)
+                {
+                    if (!volData[v.blockOffset + (((size_t)bz * v.by + by) * v.bx + bx) * 2 + 1]) continue;
+                    FireCell c;
+                    c.pos = c.power = rtV(0.0f, 0.0f, 0.0f); c.w = 0.0f;
+                    c.b[0] = bx; c.b[1] = by; c.b[2] = bz;
+                    int x1 = bx * 8 + 8 < v.nx ? bx * 8 + 8 : v.nx, y1 = by * 8 + 8 < v.ny ? by * 8 + 8 : v.ny, z1 = bz * 8 + 8 < v.nz ? bz * 8 + 8 : v.nz;
+                    for (int z = bz * 8; z < z1; z++)
+                        for (int y = by * 8; y < y1; y++)
+                            for (int x = bx * 8; x < x1; x++)
+                            {
+                                int h = volData[v.dataOffset + (((size_t)z * v.ny + y) * v.nx + x) * 2 + 1];
+                                if (!h) continue;
+                                float w = col[h].x + col[h].y + col[h].z;
+                                c.power = c.power + col[h]; c.w += w;
+                                c.pos = c.pos + rtV(x + 0.5f, y + 0.5f, z + 0.5f) * w;
+                            }
+                    if (c.w <= 0.0f) continue;
+                    RtVec3 g = c.pos * (1.0f / c.w) - tr;
+                    c.pos = gx * g.x + gy * g.y + gz * g.z;
+                    c.extra = 5.0f * powf(vol, 2.0f / 3.0f);
+                    cells.push_back(c);
+                }
+        if (cells.empty()) continue;
+        // Split where the most light is spread the widest, up to eight parts.
+        std::vector<FireGroup> gr(1);
+        gr[0].first = 0; gr[0].last = cells.size(); gr[0].Sum(cells);
+        while (gr.size() < 8)
+        {
+            int best = -1; float bs = 0.0f;
+            for (size_t i = 0; i < gr.size(); i++)
+            {
+                float s = gr[i].w * rtMax3(gr[i].var);
+                if (gr[i].last - gr[i].first >= 8 && s > bs) { bs = s; best = (int)i; }
+            }
+            if (best < 0) break;
+            FireGroup a = gr[best], b;
+            FireCellLess less;
+            less.axis = a.var.x >= a.var.y && a.var.x >= a.var.z ? 0 : (a.var.y >= a.var.z ? 1 : 2);
+            std::sort(cells.begin() + a.first, cells.begin() + a.last, less);
+            float half = 0.0f; size_t cut = a.first;
+            while (cut + 1 < a.last - 1 && half < 0.5f * a.w) half += cells[cut++].w;
+            if (cut == a.first) cut++;
+            b.first = cut; b.last = a.last; a.last = cut;
+            a.Sum(cells); b.Sum(cells);
+            gr[best] = a; gr.push_back(b);
+        }
+        for (size_t i = 0; i < gr.size(); i++)
+        {
+            RtLight L = L0;
+            L.pos = gr[i].mean;
+            L.color = gr[i].power * (mult / kPi);
+            L.radius = sqrtf((gr[i].var.x + gr[i].var.y + gr[i].var.z) / 3.0f) * 1.3f;
+            L.minDist = rtMaxf(L.radius, 1e-3f);
+            // The light comes from the glowing voxels themselves: a set of spots
+            // spread evenly over their brightness, so smoke around and between
+            // them dims it as it dims the fire that is seen.
+            const int spots = 512;
+            L.firePt = (int)firePts.size(); L.fireNum = spots;
+            unsigned int rng = rtHash((unsigned int)(k * 8 + i) + 77u);
+            float sum = 0.0f; int done = 0;
+            for (size_t c = gr[i].first; c < gr[i].last; c++)
+            {
+                sum += cells[c].w;
+                const int* b = cells[c].b;
+                int e[3] = { b[0] * 8 + 8 < v.nx ? b[0] * 8 + 8 : v.nx, b[1] * 8 + 8 < v.ny ? b[1] * 8 + 8 : v.ny, b[2] * 8 + 8 < v.nz ? b[2] * 8 + 8 : v.nz };
+                while (done < spots && ((done + 0.5f) / spots * gr[i].w <= sum || c + 1 == gr[i].last))
+                {
+                    // One voxel of this block, by its brightness.
+                    float want = rtRand(rng) * cells[c].w, at = 0.0f;
+                    RtVec3 q = rtV(0.0f, 0.0f, 0.0f);
+                    for (int z = b[2] * 8; z < e[2] && at <= want; z++)
+                        for (int y = b[1] * 8; y < e[1] && at <= want; y++)
+                            for (int x = b[0] * 8; x < e[0] && at <= want; x++)
+                            {
+                                int h = volData[v.dataOffset + (((size_t)z * v.ny + y) * v.nx + x) * 2 + 1];
+                                if (!h) continue;
+                                at += col[h].x + col[h].y + col[h].z;
+                                q = rtV((float)x, (float)y, (float)z);
+                            }
+                    q = q + rtV(rtRand(rng), rtRand(rng), rtRand(rng)) - tr;
+                    firePts.push_back(gx * q.x + gy * q.y + gz * q.z);
+                    done++;
+                }
+            }
+            L.radius = 1.5f * powf(vol, 1.0f / 3.0f);
+            if (rtMax3(L.color) > 0.0f) add.push_back(L);
+        }
+        fireLit = 1;
+    }
+    // Fire Effect: how bright each gizmo's fire looks from six sides.
+    for (size_t k = 0; k < fogs.size(); k++)
+    {
+        if (fogs[k].type != RT_FOG_FIRE) continue;
+        for (int g = 0; g < fogs[k].numGizmos; g++)
+        {
+            RtFog f = fogs[k];
+            f.gizmos[0] = fogs[k].gizmos[g]; f.numGizmos = 1;
+            const RtFogGizmo& z = f.gizmos[0];
+            // world = (local - t) R^-1, for the row-vector matrix R = r0, r1, r2.
+            RtVec3 i0 = rtCross(z.r1, z.r2), i1 = rtCross(z.r2, z.r0), i2 = rtCross(z.r0, z.r1);
+            float det = rtDot(z.r0, i0);
+            if (fabsf(det) < 1e-30f) continue;
+            RtVec3 lc = rtV(0.0f, 0.0f, z.shape == 0 ? 0.35f * z.a : 0.4f * z.c) - z.t;
+            RtVec3 c = rtV(rtDot(lc, i0), rtDot(lc, i1), rtDot(lc, i2)) * (1.0f / det);
+            float sc = powf(fabsf(1.0f / det), 1.0f / 3.0f);
+            float R = sc * (z.shape == 0 ? z.a : rtMaxf(rtMaxf(z.a, z.shape == 1 ? z.b : z.a), 0.5f * z.c)) * 1.2f;
+            RtVec3 sum = rtV(0.0f, 0.0f, 0.0f);
+            const int n = 10;
+            for (int a = 0; a < 6; a++)
+            {
+                RtVec3 d = rtV(a / 2 == 0 ? 1.0f : 0.0f, a / 2 == 1 ? 1.0f : 0.0f, a / 2 == 2 ? 1.0f : 0.0f);
+                if (a & 1) d = -d;
+                RtVec3 T, B;
+                rtBasis(d, T, B);
+                for (int i = 0; i < n * n; i++)
+                {
+                    float x = ((i % n) + 0.5f) / n * 2.0f - 1.0f, y = ((i / n) + 0.5f) / n * 2.0f - 1.0f;
+                    sum = sum + rtFireGlow(f, c + (T * x + B * y - d * 1.2f) * R, d, 2.4f * R, 0.5f);
+                }
+            }
+            RtLight L = L0;
+            L.pos = c;
+            L.color = sum * (4.0f * R * R / (6.0f * n * n) * mult / kPi);
+            L.radius = 0.35f * R;
+            L.minDist = 0.5f * R;
+            if (rtMax3(L.color) > 0.0f) add.push_back(L);
+        }
+    }
+    if (mixer && !add.empty())
+    {
+        int g = (int)groupNames.size();
+        if (g >= RT_MAX_GROUPS) { g = RT_MAX_GROUPS - 1; groupNames[g] = "Other lights, fire"; groupNodes[g] = 0; }
+        else { groupNames.push_back("Fire"); groupNodes.push_back(0); }
+        for (size_t i = 0; i < add.size(); i++) add[i].group = g;
+    }
+    lights.insert(lights.end(), add.begin(), add.end());
+    return (int)add.size();
+}
+
+void RtSceneData::BuildLightTree(int minLights)
+{
+    lightTree.clear();
+    lightDistant.clear();
+    if ((int)lights.size() < minLights) return;
+    std::vector<int> id;
+    for (int i = 0; i < (int)lights.size(); i++)
+        if (lights[i].type == RT_LIGHT_DIRECT) lightDistant.push_back(i);
+        else id.push_back(i);
+    if ((int)id.size() < minLights) { lightDistant.clear(); return; }
+
+    struct Work { int node, first, count; };
+    std::vector<Work> todo;
+    Work w0 = { 0, 0, (int)id.size() };
+    todo.push_back(w0);
+    lightTree.resize(1);
+    lightTree.reserve(id.size() * 2);
+    for (size_t t = 0; t < todo.size(); t++)
+    {
+        Work w = todo[t];
+        RtLightNode n;
+        n.bmin = rtV(RT_INF, RT_INF, RT_INF); n.bmax = -n.bmin;
+        n.even = n.decay = 0.0f; n.left = n.right = -1;
+        for (int i = w.first; i < w.first + w.count; i++)
+        {
+            n.bmin = rtVMin(n.bmin, lights[id[i]].pos);
+            n.bmax = rtVMax(n.bmax, lights[id[i]].pos);
+            if (lights[id[i]].moving)
+            {
+                n.bmin = rtVMin(n.bmin, lights[id[i]].posB);
+                n.bmax = rtVMax(n.bmax, lights[id[i]].posB);
+            }
+        }
+        if (w.count == 1)
+        {
+            const RtLight& L = lights[id[w.first]];
+            float b = fabsf(rtLuminance(L.color)) + 1e-9f, r = L.decayRadius > 0.0f ? L.decayRadius : 1.0f;
+            if (L.useFarAtten && L.decay == 0) { n.decay = b * L.farEnd * L.farEnd; n.even = 0.01f * b; }
+            else if (L.decay == 0) n.even = b;
+            else { n.decay = b * r * r; n.even = L.decay == 1 ? 0.02f * b : 0.0f; }
+            n.left = ~id[w.first];
+        }
+        else
+        {
+            RtVec3 e = n.bmax - n.bmin;
+            int axis = e.x >= e.y && e.x >= e.z ? 0 : (e.y >= e.z ? 1 : 2);
+            int half = w.count / 2;
+            std::nth_element(id.begin() + w.first, id.begin() + w.first + half, id.begin() + w.first + w.count,
+                             LightAxisLess(lights, axis));
+            n.left = (int)lightTree.size(); n.right = n.left + 1;
+            lightTree.resize(lightTree.size() + 2);
+            Work a = { n.left, w.first, half }, b = { n.right, w.first + half, w.count - half };
+            todo.push_back(a); todo.push_back(b);
+        }
+        lightTree[w.node] = n;
+    }
+    // Brightness upwards (children come after their parent).
+    for (int i = (int)lightTree.size() - 1; i >= 0; i--)
+        if (lightTree[i].left >= 0)
+        {
+            const RtLightNode &a = lightTree[lightTree[i].left], &b = lightTree[lightTree[i].right];
+            lightTree[i].even = a.even + b.even;
+            lightTree[i].decay = a.decay + b.decay;
+        }
 }
 
 //---------------------------------------------------------------------

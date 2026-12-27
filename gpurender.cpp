@@ -1,8 +1,8 @@
 /**********************************************************************
     gpurender.cpp - GPU Render for 3ds Max 2009 x64
 
-    The renderer plugin: the Render Setup rollup and its saved settings,
-    loading the CUDA back end (gpurender_cuda.dll), and the render flow:
+    The renderer plugin's render flow (its rollups: panel.cpp, settings:
+    settings.cpp, GPUs: backends.h/.cpp, ActiveShade: activeshade.cpp):
       export the scene (export.cpp) -> region / exposure / depth of field
       -> texture memory
       -> trace on the GPUs (or the CPU fallback, cpurender.cpp)
@@ -11,1091 +11,18 @@
     Also registers the GPU PBR Material (pbrmtl.cpp).
  **********************************************************************/
 
-#include "max.h"
-#include "bmmlib.h"   // defines BMMExport, then includes bitmap.h
-#include "render.h"
-#include "resource.h"
-#include "export.h"
-#include "cpurender.h"
-#include "grc_api.h"
-#include "grscene.h"
-#include "pbrmtl.h"
-#include "denoise.h"
-#include "renderelements.h"
-#include "pbbitmap.h"
-#include "gbuf.h"
-#include "toneop.h"
-#include "iFnPub.h"
-#include "stdmat.h"
-#include "interactiverender.h"
-#include <stdarg.h>
-#include <process.h>
-#include <stdio.h>
-#include <vector>
-#include <string>
-#include <algorithm>
-
-#define GPURENDER_CLASS_ID Class_ID(0x5a3c71e2, 0x1f9b4d06)
+#include "gpurender.h"
 
 HINSTANCE hInstance = NULL;
+LastRender gLast;
+GrElementCompat gElementCompat;
 
-static TCHAR* GetString(int id)
+TCHAR* GrGetString(int id)
 {
     static TCHAR buf[256];
     if (hInstance && LoadString(hInstance, id, buf, sizeof(buf) / sizeof(buf[0])))
         return buf;
     return _T("");
-}
-
-// Shared with the other source files.
-TCHAR* GrGetString(int id) { return GetString(id); }
-
-//---------------------------------------------------------------------
-// CUDA back ends, loaded at runtime from the DLLs next to this plugin, one
-// per CUDA toolkit (grc_api.h). Every GPU goes to the newest back end with
-// native code for it (else the newest that can run it at all), so a mix of
-// old and new cards uses several back ends at once. With none, the CPU.
-//---------------------------------------------------------------------
-struct GrBackend
-{
-    const char*   file;
-    const TCHAR*  label;
-    int           ccMin, ccMax;          // native code (compute capability x 10)
-    HMODULE       module;
-    GrcDeviceInfoFn fnDeviceInfo;
-    GrcRenderFn   fnRender;
-    GrcDenoiseFn  fnDenoise;
-    int           devices;
-    TSTR          status;                // why it isn't used, if it isn't
-};
-
-struct GrGpu                             // one physical GPU
-{
-    GrcDeviceInfo info;
-    int backend, local;                  // its back end, and its number there
-};
-
-class GpuBridge
-{
-public:
-    GpuBridge() : tried(false) {}
-
-    // GPU denoising (first back end with a GPU); false if unavailable or it failed.
-    bool Denoise(float* rgba, const DenoiseGuide& g, float strength, TSTR& error)
-    {
-        if (!Available()) return false;
-        GrBackend& be = backends[gpus[0].backend];
-        if (!be.fnDenoise) return false;
-        char err[256] = { 0 };
-        int r = be.fnDenoise(rgba, &g.normal[0], &g.depth[0], &g.albedo[0], g.w, g.h, strength, err, sizeof(err));
-        error = err;
-        return r == GRC_OK;
-    }
-
-    // Memory of the smallest selected GPU, in bytes (0 if none).
-    size_t MinMemory(unsigned mask)
-    {
-        Load();
-        size_t m = 0;
-        for (int d = 0; d < (int)gpus.size(); d++)
-            if (Selected(mask, d) && (m == 0 || gpus[d].info.memBytes < m)) m = gpus[d].info.memBytes;
-        return m;
-    }
-
-    bool Available() { Load(); return !gpus.empty(); }
-    int DeviceCount() { Load(); return (int)gpus.size(); }
-    static bool Selected(unsigned mask, int d) { return mask == 0u || (d < 32 && ((mask >> d) & 1u)); }
-    const TCHAR* BackendLabel(int b) { Load(); return backends[b].label; }
-
-    // The back ends a selection uses, and each one's own device mask.
-    int Split(unsigned mask, std::vector<int>& be, std::vector<unsigned>& local)
-    {
-        Load();
-        be.clear(); local.clear();
-        for (int d = 0; d < (int)gpus.size(); d++)
-        {
-            if (!Selected(mask, d)) continue;
-            size_t k = 0;
-            while (k < be.size() && be[k] != gpus[d].backend) k++;
-            if (k == be.size()) { be.push_back(gpus[d].backend); local.push_back(0u); }
-            local[k] |= 1u << gpus[d].local;
-        }
-        return (int)be.size();
-    }
-
-    int RenderOn(int b, unsigned localMask, const RtScene& scene, int width, int height, int aa, float noise,
-                 const GrcOptions& opt, float* rgba, GrcProgressFn progress, void* user, TSTR& error, GrcRenderStats& stats)
-    {
-        GrcOptions o = opt;
-        o.deviceMask = localMask;
-        char err[512] = { 0 };
-        int r = backends[b].fnRender(&scene, width, height, aa, noise, &o, rgba, progress, user, err, sizeof(err), &stats);
-        if (r == GRC_OK && stats.optixFailed > 0)
-        {
-            GrLog(_T("OptiX: couldn't start (%hs); the hit search used CUDA"), err);
-            err[0] = 0;
-        }
-        else if (r == GRC_OK && stats.optix > 0)
-            GrLog(_T("OptiX: hit search on the RT cores (%d GPU%s)"), stats.optix, stats.optix == 1 ? _T("") : _T("s"));
-        if (stats.gpuReset > 0)
-            GrLog(_T("GPU: %d GPU%s left unusable by an earlier failed render, reset before this one"),
-                  stats.gpuReset, stats.gpuReset == 1 ? _T("") : _T("s"));
-        error = err;
-        return r;
-    }
-
-
-    // "GPU: 2 x Quadro 6000", "GPU 1: Quadro 6000", "GPUs 0, 2: ..."
-    TSTR Describe(unsigned mask)
-    {
-        Load();
-        TSTR s;
-        if (gpus.empty()) return status;
-        int n = 0, first = -1;
-        bool same = true;
-        for (int d = 0; d < (int)gpus.size(); d++)
-            if (Selected(mask, d))
-            {
-                if (first < 0) first = d;
-                else if (strcmp(gpus[d].info.name, gpus[first].info.name) != 0) same = false;
-                n++;
-            }
-        if (n == 0) { s = _T("GPU: none of the selected GPUs is installed"); return s; }
-        if (n == (int)gpus.size() && same)
-        {
-            if (n == 1) s.printf(_T("GPU: %hs"), gpus[first].info.name);
-            else s.printf(_T("GPU: %d x %hs"), n, gpus[first].info.name);
-            return s;
-        }
-        TSTR nums, names;
-        for (int d = 0; d < (int)gpus.size(); d++)
-            if (Selected(mask, d))
-            {
-                TSTR a, c;
-                a.printf(_T("%s%d"), nums.Length() ? _T(", ") : _T(""), d);
-                c.printf(_T("%s%hs"), names.Length() ? _T(", ") : _T(""), gpus[d].info.name);
-                nums += a; names += c;
-            }
-        s.printf(_T("%s %s: %s"), n == 1 ? _T("GPU") : _T("GPUs"), nums.data(), names.data());
-        return s;
-    }
-
-    // "0: Quadro 6000 (CUDA 8)" for the panel's GPU menu.
-    TSTR MenuName(int d)
-    {
-        Load();
-        TSTR s;
-        if (d >= 0 && d < (int)gpus.size())
-            s.printf(_T("%d: %hs (%s)"), d, gpus[d].info.name, backends[gpus[d].backend].label);
-        return s;
-    }
-
-    // A line per GPU (number, name, compute capability, memory, back end,
-    // used or not), then a line per back end that isn't used and why.
-    TSTR List(unsigned mask)
-    {
-        Load();
-        TSTR s;
-        for (int d = 0; d < (int)gpus.size(); d++)
-        {
-            const GrcDeviceInfo& i = gpus[d].info;
-            TSTR one;
-            one.printf(_T("%d: %hs, compute %d.%d, %d MB, %s, %s\n"), d, i.name, i.ccMajor, i.ccMinor,
-                       (int)(i.memBytes >> 20), backends[gpus[d].backend].label, Selected(mask, d) ? _T("used") : _T("not used"));
-            s += one;
-        }
-        for (size_t b = 0; b < backends.size(); b++)
-        {
-            bool used = false;
-            for (size_t d = 0; d < gpus.size(); d++) used = used || gpus[d].backend == (int)b;
-            if (used) continue;
-            TSTR one;
-            one.printf(_T("%s: %s\n"), backends[b].label, backends[b].status.data());
-            s += one;
-        }
-        if (gpus.empty()) s += status;
-        return s;
-    }
-
-    // Benchmark: renders a scene file's scene on GPU d alone. Returns the
-    // report line (name, back end, seconds, mean brightness, checksum).
-    TSTR Bench(int d, const GrsFile& f)
-    {
-        Load();
-        TSTR line;
-        if (d < 0 || d >= (int)gpus.size()) return line;
-        const GrcDeviceInfo& i = gpus[d].info;
-        GrcOptions o;
-        memset(&o, 0, sizeof(o));
-        o.bucketMode = f.set.bucketMode; o.bucketRows = f.set.bucketRows;
-        o.wavefront = f.set.wavefront; o.timeLimit = f.set.timeLimit;
-        std::vector<float> rgba((size_t)f.set.width * f.set.height * 4, 0.0f);
-        GrcRenderStats st;
-        memset(&st, 0, sizeof(st));
-        TSTR err;
-        LARGE_INTEGER q0, q1, fq;
-        QueryPerformanceFrequency(&fq); QueryPerformanceCounter(&q0);
-        int r = RenderOn(gpus[d].backend, 1u << gpus[d].local, f.scene, f.set.width, f.set.height, f.set.aa,
-                         f.set.noise, o, &rgba[0], NULL, NULL, err, st);
-        QueryPerformanceCounter(&q1);
-        double secs = (double)(q1.QuadPart - q0.QuadPart) / (double)fq.QuadPart;
-        if (r != GRC_OK)
-        {
-            line.printf(_T("GPU %d: %hs (%s): failed: %s\n"), d, i.name, backends[gpus[d].backend].label, err.data());
-            return line;
-        }
-        double mean = 0.0;
-        unsigned sum = grsChecksum(&rgba[0], f.set.width, f.set.height, mean);
-        line.printf(_T("GPU %d: %hs, compute %d.%d (%s): %.2f s, mean %.4f, checksum %08x\n"), d, i.name,
-                    i.ccMajor, i.ccMinor, backends[gpus[d].backend].label, secs, mean, sum);
-        return line;
-    }
-
-private:
-    bool tried;
-    std::vector<GrBackend> backends;
-    std::vector<GrGpu> gpus;             // in PCI order (the same in every back end)
-    TSTR status;
-
-    static bool Native(const GrBackend& b, const GrcDeviceInfo& i)
-    {
-        int cc = i.ccMajor * 10 + i.ccMinor;
-        return cc >= b.ccMin && cc <= b.ccMax;
-    }
-
-    void LoadOne(const char* file, const TCHAR* label, int ccMin, int ccMax)
-    {
-        GrBackend b;
-        b.file = file; b.label = label; b.ccMin = ccMin; b.ccMax = ccMax;
-        b.module = NULL; b.fnDeviceInfo = NULL; b.fnRender = NULL; b.fnDenoise = NULL; b.devices = 0;
-
-        TCHAR path[MAX_PATH];
-        DWORD n = GetModuleFileName(hInstance, path, MAX_PATH);
-        while (n > 0 && path[n - 1] != _T('\\')) n--;
-        path[n] = 0;
-        TSTR name;
-        name.printf(_T("%hs"), file);
-        _tcsncat(path, name.data(), MAX_PATH - n - 1);
-        if (GetFileAttributes(path) == INVALID_FILE_ATTRIBUTES) return;     // not installed: not listed
-
-        b.module = LoadLibraryEx(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
-        if (!b.module)
-        {
-            b.status.printf(_T("%hs failed to load (error %u)"), file, (unsigned)GetLastError());
-            backends.push_back(b);
-            return;
-        }
-        GrcApiVersionFn fnVersion = (GrcApiVersionFn)GetProcAddress(b.module, "grcApiVersion");
-        GrcDeviceCountFn fnCount = (GrcDeviceCountFn)GetProcAddress(b.module, "grcDeviceCount");
-        GrcLayoutFn fnLayout = (GrcLayoutFn)GetProcAddress(b.module, "grcLayout");
-        b.fnDeviceInfo = (GrcDeviceInfoFn)GetProcAddress(b.module, "grcDeviceInfo");
-        b.fnRender = (GrcRenderFn)GetProcAddress(b.module, "grcRender");
-        b.fnDenoise = (GrcDenoiseFn)GetProcAddress(b.module, "grcDenoise");
-        if (!fnVersion || !fnCount || !b.fnDeviceInfo || !b.fnRender || !fnLayout || fnVersion() != GRC_API_VERSION)
-        {
-            b.status.printf(_T("%hs is the wrong version"), file);
-            b.fnRender = NULL;
-            backends.push_back(b);
-            return;
-        }
-        unsigned mine[GRC_LAYOUT_COUNT], theirs[GRC_LAYOUT_COUNT];
-        grcLayoutSizes(mine);
-        memset(theirs, 0, sizeof(theirs));
-        if (fnLayout(theirs, GRC_LAYOUT_COUNT) != GRC_LAYOUT_COUNT || memcmp(mine, theirs, sizeof(mine)) != 0)
-        {
-            int k = 0;
-            while (k < GRC_LAYOUT_COUNT && mine[k] == theirs[k]) k++;
-            b.status.printf(_T("%hs lays out the scene differently (struct %d: %u bytes, plugin %u) - not used"),
-                            file, k, k < GRC_LAYOUT_COUNT ? theirs[k] : 0u, k < GRC_LAYOUT_COUNT ? mine[k] : 0u);
-            b.fnRender = NULL;
-            backends.push_back(b);
-            return;
-        }
-        b.devices = fnCount();
-        if (b.devices <= 0) b.status = _T("no GPU it can use (or the driver is too old for it)");
-        int bi = (int)backends.size();
-        backends.push_back(b);
-        for (int d = 0; d < b.devices; d++)
-        {
-            GrcDeviceInfo info;
-            memset(&info, 0, sizeof(info));
-            if (!b.fnDeviceInfo(d, &info)) continue;
-            size_t k = 0;
-            while (k < gpus.size() && !(gpus[k].info.pciDomain == info.pciDomain && gpus[k].info.pciBus == info.pciBus
-                                         && gpus[k].info.pciDevice == info.pciDevice))
-                k++;
-            if (k == gpus.size())
-            {
-                GrGpu g;
-                g.info = info; g.backend = bi; g.local = d;
-                gpus.push_back(g);
-            }
-            // Back ends load oldest first: a newer one takes the card when it
-            // has native code for it, or when the older one hasn't either.
-            else if (Native(backends[bi], info) || !Native(backends[gpus[k].backend], gpus[k].info))
-            {
-                gpus[k].backend = bi;
-                gpus[k].local = d;
-            }
-        }
-    }
-
-    void Load()
-    {
-        if (tried) return;
-        tried = true;
-        LoadOne(GRC_DLL_CUDA8, _T("CUDA 8"), 20, 52);
-        if (backends.empty() || strcmp(backends[0].file, GRC_DLL_CUDA8) != 0)
-            LoadOne(GRC_DLL_LEGACY, _T("CUDA 8"), 20, 52);
-        LoadOne(GRC_DLL_CUDA11, _T("CUDA 11"), 35, 86);
-        LoadOne(GRC_DLL_CUDA12, _T("CUDA 12"), 50, 120);
-        LoadOne(GRC_DLL_OPTIX, _T("OptiX"), 75, 120);    // last: takes Turing and newer
-        // PCI order: the same numbers whichever back ends are installed.
-        for (size_t i = 1; i < gpus.size(); i++)
-            for (size_t j = i; j > 0; j--)
-            {
-                const GrcDeviceInfo& x = gpus[j - 1].info;
-                const GrcDeviceInfo& y = gpus[j].info;
-                bool after = x.pciDomain != y.pciDomain ? x.pciDomain > y.pciDomain
-                           : x.pciBus != y.pciBus ? x.pciBus > y.pciBus : x.pciDevice > y.pciDevice;
-                if (!after) break;
-                GrGpu t = gpus[j - 1]; gpus[j - 1] = gpus[j]; gpus[j] = t;
-            }
-        if (gpus.empty())
-        {
-            if (backends.empty()) status = _T("CPU (no gpurender_cuda*.dll found)");
-            else
-            {
-                status = _T("CPU (");
-                for (size_t b = 0; b < backends.size(); b++)
-                {
-                    TSTR one;
-                    one.printf(_T("%s%s: %s"), b ? _T("; ") : _T(""), backends[b].label, backends[b].status.data());
-                    status += one;
-                }
-                status += _T(")");
-            }
-        }
-    }
-};
-
-static GpuBridge gGpu;
-
-// The plugin's folder (with the trailing backslash).
-// The real Windows version (GetVersionEx says 6.2 on Windows 10/11 to
-// programs without a manifest for them). Numbers only; the service-pack
-// text stays as GetVersionEx gave it.
-static void GrRealVersion(OSVERSIONINFOEX& os)
-{
-    typedef LONG (WINAPI* RtlGetVersionFn)(OSVERSIONINFOEXW*);
-    RtlGetVersionFn fn = (RtlGetVersionFn)GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlGetVersion");
-    OSVERSIONINFOEXW w;
-    memset(&w, 0, sizeof(w));
-    w.dwOSVersionInfoSize = sizeof(w);
-    if (fn && fn(&w) == 0)
-    {
-        os.dwMajorVersion = w.dwMajorVersion; os.dwMinorVersion = w.dwMinorVersion; os.dwBuildNumber = w.dwBuildNumber;
-    }
-}
-
-static TSTR GrPluginDir()
-{
-    TCHAR path[MAX_PATH];
-    DWORD n = GetModuleFileName(hInstance, path, MAX_PATH);
-    while (n > 0 && path[n - 1] != _T('\\')) n--;
-    path[n] = 0;
-    return TSTR(path);
-}
-
-// A path as a char string (the scene file functions are char-only).
-static std::string GrNarrow(const TCHAR* t)
-{
-#ifdef _UNICODE
-    char buf[MAX_PATH * 2];
-    WideCharToMultiByte(CP_ACP, 0, t, -1, buf, sizeof(buf), NULL, NULL);
-    return std::string(buf);
-#else
-    return std::string(t);
-#endif
-}
-
-// GPURender.saveScene "<file>": the next render also writes its exported
-// scene and settings there (a .grs file for grtest.exe), then forgets it.
-static TSTR gSaveScenePath;
-
-// Which GPUs render: bit i = CUDA device i, 0 = all. Saved per machine (not
-// with the scene, which may move to a PC with other cards) in
-// plugcfg\gpurender.ini, [GPUs] use = all | 0,2,...
-static unsigned gDevMask = 0u;
-static bool gDevMaskRead = false;
-
-static TSTR GrIniPath()
-{
-    TSTR p = GetCOREInterface()->GetDir(APP_PLUGCFG_DIR);
-    p += _T("\\gpurender.ini");
-    return p;
-}
-
-// "all" -> 0; "0,2" -> bits 0 and 2; ",cpu" adds the CPU (cpu = true). False if a
-// part is not a number 0..31, "all" or "cpu", or no GPU is named.
-static bool GrParseDevices(const TCHAR* text, unsigned& mask, bool& cpu)
-{
-    TSTR t(text ? text : _T(""));
-    unsigned m = 0u;
-    bool all = t.Length() == 0, c = false;
-    const TCHAR* p = t.data();
-    while (*p)
-    {
-        while (*p == _T(' ') || *p == _T(',')) p++;
-        if (!*p) break;
-        if (_tcsnicmp(p, _T("all"), 3) == 0) { all = true; p += 3; continue; }
-        if (_tcsnicmp(p, _T("cpu"), 3) == 0) { c = true; p += 3; continue; }
-        if (*p < _T('0') || *p > _T('9')) return false;
-        int v = 0;
-        while (*p >= _T('0') && *p <= _T('9')) v = v * 10 + (*p++ - _T('0'));
-        if (v > 31) return false;
-        m |= 1u << v;
-    }
-    if (!all && m == 0u) return false;
-    mask = all ? 0u : m;
-    cpu = c;
-    return true;
-}
-
-static bool gDevCpu = false;      // the CPU joins the GPUs (work queue)
-
-static unsigned GrDevMask()
-{
-    if (!gDevMaskRead)
-    {
-        gDevMaskRead = true;
-        TCHAR buf[128] = { 0 };
-        GetPrivateProfileString(_T("GPUs"), _T("use"), _T("all"), buf, 128, GrIniPath().data());
-        unsigned m = 0u;
-        bool c = false;
-        if (GrParseDevices(buf, m, c)) { gDevMask = m; gDevCpu = c; }
-    }
-    return gDevMask;
-}
-
-static TSTR GrDevText(unsigned m, bool cpu)
-{
-    TSTR v;
-    if (m == 0u) v = _T("all");
-    else for (int d = 0; d < 32; d++) if ((m >> d) & 1u)
-    {
-        TSTR one; one.printf(_T("%s%d"), v.Length() ? _T(",") : _T(""), d); v += one;
-    }
-    if (cpu) v += _T(",cpu");
-    return v;
-}
-
-static void GrSetDevMask(unsigned m, bool cpu)
-{
-    gDevMask = m; gDevCpu = cpu; gDevMaskRead = true;
-    TSTR v = GrDevText(m, cpu);
-    WritePrivateProfileString(_T("GPUs"), _T("use"), v.data(), GrIniPath().data());
-}
-
-// The last render's results, shared by all renderer instances: Max may
-// render with a copy of the renderer (e.g. MAXScript render()), and the
-// rollup should still show what happened.
-struct LastRender
-{
-    bool        valid;
-    ExportStats stats;
-    DWORD       exportMs, traceMs;
-    TSTR        device, error, memInfo;
-    LastRender() : valid(false), exportMs(0), traceMs(0) {}
-};
-static LastRender gLast;
-
-//---------------------------------------------------------------------
-// Renderer
-//---------------------------------------------------------------------
-class GPURenderParamDlg;
-
-//---------------------------------------------------------------------
-// Render elements
-//---------------------------------------------------------------------
-// Max's standard render elements that GPU Render fills in.
-enum ElemKind
-{
-    EK_DIFFUSE, EK_SPECULAR, EK_REFLECT, EK_REFRACT, EK_EMIT, EK_BACKGROUND, EK_LIGHTING,
-    EK_Z, EK_ALPHA, EK_OBJECTID, EK_MATERIALID, EK_AO
-};
-
-static int ElementKind(Animatable* e)
-{
-    if (!e) return -1;
-    // Ambient occlusion: mental ray's "mr A&D Raw: Ambient Occlusion"
-    // element (Max 2009 has no standard AO element).
-    TSTR cls;
-    e->GetClassName(cls);
-    if (_tcsstr(cls.data(), _T("Ambient Occlusion"))) return EK_AO;
-    Class_ID c = e->ClassID();
-    if (c.PartB() != 0) return -1;
-    switch (c.PartA())
-    {
-    case 0x04: return EK_DIFFUSE;
-    case 0x02: return EK_SPECULAR;
-    case 0x06: return EK_REFLECT;
-    case 0x07: return EK_REFRACT;
-    case 0x05: return EK_EMIT;          // Self-Illumination
-    case 0x0f: return EK_BACKGROUND;
-    case 0x11: return EK_LIGHTING;
-    case 0x0c: return EK_Z;
-    case 0x0d: return EK_ALPHA;
-    case 0x15: return EK_OBJECTID;
-    case 0x14: return EK_MATERIALID;
-    }
-    return -1;
-}
-
-// Path-traced element (RT_AOV_*) for a kind, or -1.
-static int ElementAov(int kind)
-{
-    switch (kind)
-    {
-    case EK_DIFFUSE:    return RT_AOV_DIFFUSE;
-    case EK_SPECULAR:   return RT_AOV_SPECULAR;
-    case EK_REFLECT:    return RT_AOV_REFLECT;
-    case EK_REFRACT:    return RT_AOV_REFRACT;
-    case EK_EMIT:       return RT_AOV_EMIT;
-    case EK_BACKGROUND: return RT_AOV_BACKGROUND;
-    case EK_LIGHTING:   return RT_AOV_LIGHTING;
-    case EK_AO:         return RT_AOV_AO;
-    }
-    return -1;
-}
-
-struct ElemOut
-{
-    IRenderElement* el;
-    int kind;
-    Bitmap* bm;
-    TSTR name;
-};
-
-// Max asks the renderer which element types it fills in.
-struct GrElementCompat : public IRenderElementCompatible
-{
-    BOOL IsCompatible(IRenderElement* e) { return ElementKind(e) >= 0; }
-};
-static GrElementCompat gElementCompat;
-
-class GPURenderer;
-class GrIRender;
-void* GrIRenderInterface(GPURenderer* r, GrIRender*& ir);   // ActiveShade (below)
-void GrIRenderDelete(GrIRender* ir);
-
-class GPURenderer : public Renderer
-{
-public:
-    GrIRender* irender;           // ActiveShade, made on first request
-    // ActiveShade: keep the exported scene (keepExport) so the full pass
-    // after a quick one can trace it again without exporting (reuseExport).
-    RtSceneData kept;
-    bool keptValid, keepExport, reuseExport;
-    void* GetInterface(ULONG id)
-    {
-        if (id == IRenderElementCompatible::IID) return static_cast<IRenderElementCompatible*>(&gElementCompat);
-        if (id == I_RENDER_ID) return GrIRenderInterface(this, irender);
-        return Renderer::GetInterface(id);
-    }
-    BaseInterface* GetInterface(Interface_ID id) { return Renderer::GetInterface(id); }
-
-    INode*      sceneNode;
-    INode*      viewNode;
-    ViewParams  viewParams;
-    TemporalHistory history;      // animation: the previous frame, for temporal denoising
-    // Animation (several frames between Open and Close): from the second
-    // frame the scene cache is on (unchanged objects and their BVHs are
-    // reused), and each frame gets a line in %TEMP%\gpurender_frames.txt.
-    int         framesSinceOpen;
-    bool        animCache;
-    bool        renderBegun;      // RenderBegin sent to the scene (Open), RenderEnd due (Close)
-    DWORD       animStartMs, animSlowMs;
-    int         animSlowFrame;
-    RendParams  RP;
-    std::vector<DefaultLight> defLights;
-
-    // Results of the last render, shown in the rollup.
-    ExportStats lastStats;
-    DWORD       lastExportMs, lastTraceMs;
-    int         lastThreads;
-    TSTR        lastError;
-    TSTR        lastDevice;
-
-    // Parameters (saved with the scene).
-    BOOL        forceCPU;
-    int         aaGrid;       // antialiasing: aaGrid x aaGrid samples per pixel
-    int         maxDepth;     // max reflection/refraction bounces
-    BOOL        giEnabled;    // global illumination (path traced)
-    int         giBounces;    // diffuse bounces
-    int         giPaths;      // paths per antialiasing sample
-    int         lightSamples; // samples per area light
-    int         lightPicks;   // many lights: lights shadow-tested per shading point (0 = all)
-    BOOL        wavefront;    // GPU: wavefront mode (MAXScript option, not saved)
-    BOOL        workQueue;    // GPU through the plugin's work queue even alone (MAXScript option, not saved; for testing)
-    BOOL        caustics;     // photon-mapped caustics from the lights through glass and mirrors
-    int         causticPhotons; // photons sent per frame
-    float       causticRadius;  // gather radius (0 = 2% of the size of the glass / mirror objects)
-    float       skyMult;      // sky / environment light multiplier
-    float       noiseThresh;  // adaptive sampling: stop when this clean (0 = off)
-    float       timeLimit;    // seconds of tracing, then stop (0 = none; GPU)
-    int         texLimit;     // largest texture side in pixels (0 = no limit)
-    BOOL        texCompress;  // block-compress textures (else only when they wouldn't fit)
-    BOOL        clayRender;   // every material plain grey (checking lighting and modelling)
-    float       aoDistance;   // ambient occlusion element ray length (0 = 5% of the scene)
-    // Image (post effects on the finished image, all off by default; denoise.h)
-    float       bloom, bloomSize, glare, glareAngle, chromatic, distortion, grain;
-    int         glareSpikes;
-    BOOL        filmic;
-    // Realism (all off by default): GI bounces with Russian roulette up to
-    // giMaxBounces; aerial perspective distance; scattering medium.
-    int         giMaxBounces;
-    float       aerialDist, mediumDensity, mediumAlbedo, mediumG, mediumMaxDist;
-    BOOL        lowNoise;         // low-discrepancy samples
-    BOOL        clampBounce;      // firefly clamp on bounce light only
-    float       cloudCover, cloudBase, cloudTop, cloudSize, cloudDensity;   // metres; density 1 = normal
-    int         cloudSeed;
-    int         bladeCount;   // depth of field: aperture blades (0 = round)
-    float       exposureEV;   // exposure in stops (+ = brighter)
-    BOOL        denoise;      // filter the finished image
-    float       denoiseAmt;   // 0..1
-    BOOL        bucketsAlways;// render in row bands even when the frame fits
-    BOOL        dofEnabled;   // depth of field from the camera target, at fStop
-    float       fStop;
-    BOOL        motionBlur;   // moving objects and camera blurred over the shutter
-    float       shutter;      // shutter open, in frames (centred on the frame)
-    bool        checkOnly;    // Check scene: export and report, don't trace
-    TSTR        checkReport;
-    TSTR        lastMemInfo;  // memory / bucket summary of the last render
-
-    GPURenderParamDlg* activeDlg;
-
-    GPURenderer() : irender(NULL), keptValid(false), keepExport(false), reuseExport(false), framesSinceOpen(0), animCache(false), renderBegun(false), animStartMs(0), animSlowMs(0), animSlowFrame(0), sceneNode(NULL), viewNode(NULL), lastExportMs(0), lastTraceMs(0),
-                    lastThreads(0), activeDlg(NULL) { ResetParams(); }
-    ~GPURenderer() { if (irender) GrIRenderDelete(irender); }
-
-    IOResult Save(ISave* isave);
-    IOResult Load(ILoad* iload);
-
-    int Open(INode* scene, INode* vnode, ViewParams* viewPar, RendParams& rp,
-             HWND hwnd, DefaultLight* defaultLights = NULL, int numDefLights = 0,
-             RendProgressCallback* prog = NULL);
-    int Render(TimeValue t, Bitmap* tobm, FrameRendParams& frp, HWND hwnd,
-               RendProgressCallback* prog = NULL, ViewParams* vp = NULL);
-    void Close(HWND hwnd, RendProgressCallback* prog = NULL);
-
-    RendParamDlg* CreateParamDialog(IRendParams* ir, BOOL prog = FALSE);
-    void ResetParams()
-    {
-        forceCPU = FALSE; aaGrid = 2; maxDepth = 6;
-        giEnabled = FALSE; giBounces = 2; giPaths = 4; lightSamples = 4; lightPicks = 8; wavefront = FALSE; workQueue = FALSE; caustics = FALSE; causticPhotons = 1000000; causticRadius = 0.0f; skyMult = 1.0f;
-        noiseThresh = 0.02f; timeLimit = 0.0f;
-        texLimit = 0; texCompress = FALSE; bucketsAlways = FALSE; exposureEV = 0.0f;
-        clayRender = FALSE; aoDistance = 0.0f; bladeCount = 0;
-        denoise = TRUE; denoiseAmt = 1.0f;
-        dofEnabled = FALSE; fStop = 2.8f; checkOnly = false;
-        motionBlur = FALSE; shutter = 0.5f;
-        bloom = 0.0f; bloomSize = 1.0f; glare = 0.0f; glareSpikes = 6; glareAngle = 0.0f;
-        chromatic = 0.0f; distortion = 0.0f; grain = 0.0f; filmic = FALSE;
-        giMaxBounces = 0; aerialDist = 0.0f; mediumDensity = 0.0f; mediumAlbedo = 0.9f;
-        mediumG = 0.6f; mediumMaxDist = 0.0f;
-        lowNoise = FALSE; clampBounce = FALSE;
-        cloudCover = 0.0f; cloudBase = 1200.0f; cloudTop = 3000.0f; cloudSize = 1500.0f; cloudDensity = 1.0f; cloudSeed = 1;
-    }
-
-    // Draft / Preview / Final buttons.
-    void ApplyPreset(int which)
-    {
-        static const int   aa[3]     = { 1, 2, 4 };
-        static const int   depth[3]  = { 4, 6, 8 };
-        static const int   bounce[3] = { 1, 2, 3 };
-        static const int   paths[3]  = { 2, 4, 8 };
-        static const int   ls[3]     = { 2, 4, 8 };
-        static const float noise[3]  = { 0.05f, 0.02f, 0.01f };
-        aaGrid = aa[which]; maxDepth = depth[which]; giEnabled = TRUE; giBounces = bounce[which];
-        giPaths = paths[which]; lightSamples = ls[which]; noiseThresh = noise[which];
-        denoise = TRUE; denoiseAmt = 1.0f;
-    }
-
-    RefTargetHandle Clone(RemapDir& remap)
-    {
-        GPURenderer* r = new GPURenderer();
-        r->forceCPU = forceCPU;
-        r->aaGrid = aaGrid;
-        r->maxDepth = maxDepth;
-        r->giEnabled = giEnabled;
-        r->giBounces = giBounces;
-        r->giPaths = giPaths;
-        r->lightSamples = lightSamples;
-        r->lightPicks = lightPicks;
-        r->wavefront = wavefront;
-        r->workQueue = workQueue;
-        r->caustics = caustics; r->causticPhotons = causticPhotons; r->causticRadius = causticRadius;
-        r->skyMult = skyMult;
-        r->bloom = bloom; r->bloomSize = bloomSize; r->glare = glare; r->glareSpikes = glareSpikes;
-        r->glareAngle = glareAngle; r->chromatic = chromatic; r->distortion = distortion;
-        r->grain = grain; r->filmic = filmic;
-        r->giMaxBounces = giMaxBounces; r->aerialDist = aerialDist; r->mediumDensity = mediumDensity;
-        r->mediumAlbedo = mediumAlbedo; r->mediumG = mediumG; r->mediumMaxDist = mediumMaxDist;
-        r->lowNoise = lowNoise; r->clampBounce = clampBounce; r->cloudCover = cloudCover; r->cloudBase = cloudBase;
-        r->cloudTop = cloudTop; r->cloudSize = cloudSize; r->cloudDensity = cloudDensity; r->cloudSeed = cloudSeed;
-        r->noiseThresh = noiseThresh;
-        r->timeLimit = timeLimit;
-        r->texLimit = texLimit;
-        r->texCompress = texCompress;
-        r->clayRender = clayRender;
-        r->aoDistance = aoDistance;
-        r->bladeCount = bladeCount;
-        r->bucketsAlways = bucketsAlways;
-        r->exposureEV = exposureEV;
-        r->denoise = denoise;
-        r->denoiseAmt = denoiseAmt;
-        r->dofEnabled = dofEnabled;
-        r->fStop = fStop;
-        r->motionBlur = motionBlur;
-        r->shutter = shutter;
-        BaseClone(this, r, remap);
-        return r;
-    }
-    Class_ID ClassID() { return GPURENDER_CLASS_ID; }
-    void GetClassName(TSTR& s) { s = GetString(IDS_CLASS_NAME); }
-    void DeleteThis() { delete this; }
-
-    RefResult NotifyRefChanged(Interval, RefTargetHandle, PartID&, RefMessage)
-    {
-        return REF_SUCCEED;
-    }
-};
-
-//---------------------------------------------------------------------
-// Render Setup rollup
-//---------------------------------------------------------------------
-class GPURenderParamDlg : public RendParamDlg
-{
-public:
-    GPURenderer* rend;
-    IRendParams* ir;
-    HWND         hPanel;
-    HWND         hRealism;      // second rollup: the realism options
-
-    GPURenderParamDlg(GPURenderer* r, IRendParams* i, BOOL prog);
-    ~GPURenderParamDlg();
-    void AcceptParams() {}
-    void DeleteThis() { delete this; }
-    void UpdateInfo();
-    void LoadControls(BOOL prog);
-    void LoadRealism(BOOL prog);
-    void RealismChanged(int id, ISpinnerControl* spin);     // spin NULL: a check box
-    void CheckScene();
-
-    void SetupSpinner(int spinID, int editID, int lo, int hi, int value, BOOL readOnly)
-    {
-        ISpinnerControl* spin = GetISpinner(GetDlgItem(hPanel, spinID));
-        if (!spin) return;
-        spin->LinkToEdit(GetDlgItem(hPanel, editID), EDITTYPE_INT);
-        spin->SetLimits(lo, hi, FALSE);
-        spin->SetValue(value, FALSE);
-        if (readOnly) spin->Disable();
-        ReleaseISpinner(spin);
-    }
-
-    void SetupFloatSpinner(int spinID, int editID, float lo, float hi, float value, BOOL readOnly,
-                           float scale = 0.05f)
-    {
-        ISpinnerControl* spin = GetISpinner(GetDlgItem(hPanel, spinID));
-        if (!spin) return;
-        spin->LinkToEdit(GetDlgItem(hPanel, editID), EDITTYPE_FLOAT);
-        spin->SetLimits(lo, hi, FALSE);
-        spin->SetScale(scale);
-        spin->SetValue(value, FALSE);
-        if (readOnly) spin->Disable();
-        ReleaseISpinner(spin);
-    }
-};
-
-static INT_PTR CALLBACK PanelDlgProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
-{
-    GPURenderParamDlg* dlg = reinterpret_cast<GPURenderParamDlg*>(GetWindowLongPtr(hWnd, GWLP_USERDATA));
-    switch (msg)
-    {
-    case WM_INITDIALOG:
-        SetWindowLongPtr(hWnd, GWLP_USERDATA, lParam);
-        return TRUE;
-    case WM_COMMAND:
-        if (dlg && LOWORD(wParam) == IDC_GPUS && HIWORD(wParam) == BN_CLICKED)
-        {
-            // Which GPUs render (per machine, as GPURender.setDevices): a
-            // menu with a tick per GPU, and the CPU joining them.
-            int n = gGpu.DeviceCount();
-            if (n > 31) n = 31;
-            unsigned full = n > 0 ? ((1u << n) - 1u) : 0u;
-            unsigned m = GrDevMask();
-            if (m == 0u) m = full;
-            HMENU menu = CreatePopupMenu();
-            for (int d = 0; d < n; d++)
-                AppendMenu(menu, MF_STRING | (((m >> d) & 1u) ? MF_CHECKED : 0), 1 + d, gGpu.MenuName(d).data());
-            if (n == 0) AppendMenu(menu, MF_STRING | MF_GRAYED, 100, _T("No GPU found - rendering on the CPU"));
-            AppendMenu(menu, MF_SEPARATOR, 0, NULL);
-            AppendMenu(menu, MF_STRING | (gDevCpu ? MF_CHECKED : 0) | (n == 0 ? MF_GRAYED : 0), 50,
-                       _T("CPU joins the GPUs (work queue)"));
-            AppendMenu(menu, MF_STRING | (n == 0 ? MF_GRAYED : 0), 51, _T("All GPUs"));
-            RECT rc;
-            GetWindowRect(GetDlgItem(hWnd, IDC_GPUS), &rc);
-            int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_TOPALIGN, rc.right, rc.bottom, 0, hWnd, NULL);
-            DestroyMenu(menu);
-            bool cpu = gDevCpu;
-            if (cmd >= 1 && cmd <= n)
-            {
-                unsigned nm = m ^ (1u << (cmd - 1));
-                if (nm != 0u) m = nm;              // keep at least one GPU
-            }
-            else if (cmd == 50) cpu = !cpu;
-            else if (cmd == 51) m = full;
-            if (cmd > 0 && n > 0)
-            {
-                GrSetDevMask(m == full ? 0u : m, cpu);
-                dlg->UpdateInfo();
-            }
-        }
-        if (dlg && LOWORD(wParam) == IDC_FORCE_CPU && HIWORD(wParam) == BN_CLICKED)
-            dlg->rend->forceCPU = IsDlgButtonChecked(hWnd, IDC_FORCE_CPU) == BST_CHECKED;
-        if (dlg && LOWORD(wParam) == IDC_GI && HIWORD(wParam) == BN_CLICKED)
-            dlg->rend->giEnabled = IsDlgButtonChecked(hWnd, IDC_GI) == BST_CHECKED;
-        if (dlg && LOWORD(wParam) == IDC_DENOISE && HIWORD(wParam) == BN_CLICKED)
-            dlg->rend->denoise = IsDlgButtonChecked(hWnd, IDC_DENOISE) == BST_CHECKED;
-        if (dlg && LOWORD(wParam) == IDC_BUCKETS && HIWORD(wParam) == BN_CLICKED)
-            dlg->rend->bucketsAlways = IsDlgButtonChecked(hWnd, IDC_BUCKETS) == BST_CHECKED;
-        if (dlg && LOWORD(wParam) == IDC_DOF && HIWORD(wParam) == BN_CLICKED)
-            dlg->rend->dofEnabled = IsDlgButtonChecked(hWnd, IDC_DOF) == BST_CHECKED;
-        if (dlg && LOWORD(wParam) == IDC_CLAY && HIWORD(wParam) == BN_CLICKED)
-            dlg->rend->clayRender = IsDlgButtonChecked(hWnd, IDC_CLAY) == BST_CHECKED;
-        if (dlg && LOWORD(wParam) == IDC_TEXCOMP && HIWORD(wParam) == BN_CLICKED)
-            dlg->rend->texCompress = IsDlgButtonChecked(hWnd, IDC_TEXCOMP) == BST_CHECKED;
-        if (dlg && LOWORD(wParam) == IDC_MBLUR && HIWORD(wParam) == BN_CLICKED)
-            dlg->rend->motionBlur = IsDlgButtonChecked(hWnd, IDC_MBLUR) == BST_CHECKED;
-        if (dlg && HIWORD(wParam) == BN_CLICKED
-            && (LOWORD(wParam) == IDC_PRESET_DRAFT || LOWORD(wParam) == IDC_PRESET_PREVIEW
-                || LOWORD(wParam) == IDC_PRESET_FINAL))
-        {
-            dlg->rend->ApplyPreset(LOWORD(wParam) == IDC_PRESET_DRAFT ? 0 : (LOWORD(wParam) == IDC_PRESET_PREVIEW ? 1 : 2));
-            dlg->LoadControls(FALSE);
-        }
-        if (dlg && LOWORD(wParam) == IDC_CHECK_SCENE && HIWORD(wParam) == BN_CLICKED)
-            dlg->CheckScene();
-        return TRUE;
-    case CC_SPINNER_CHANGE:
-        if (dlg)
-        {
-            ISpinnerControl* spin = reinterpret_cast<ISpinnerControl*>(lParam);
-            switch (LOWORD(wParam))
-            {
-            case IDC_AA_SPIN:    dlg->rend->aaGrid = spin->GetIVal(); break;
-            case IDC_DEPTH_SPIN: dlg->rend->maxDepth = spin->GetIVal(); break;
-            case IDC_GIB_SPIN:   dlg->rend->giBounces = spin->GetIVal(); break;
-            case IDC_GIP_SPIN:   dlg->rend->giPaths = spin->GetIVal(); break;
-            case IDC_LS_SPIN:    dlg->rend->lightSamples = spin->GetIVal(); break;
-            case IDC_SKY_SPIN:   dlg->rend->skyMult = spin->GetFVal(); break;
-            case IDC_NOISE_SPIN: dlg->rend->noiseThresh = spin->GetFVal(); break;
-            case IDC_TLIMIT_SPIN: dlg->rend->timeLimit = spin->GetFVal(); break;
-            case IDC_TEX_SPIN:   dlg->rend->texLimit = spin->GetIVal(); break;
-            case IDC_EXPO_SPIN:  dlg->rend->exposureEV = spin->GetFVal(); break;
-            case IDC_DN_SPIN:    dlg->rend->denoiseAmt = spin->GetFVal(); break;
-            case IDC_FSTOP_SPIN: dlg->rend->fStop = spin->GetFVal(); break;
-            case IDC_SHUTTER_SPIN: dlg->rend->shutter = spin->GetFVal(); break;
-            case IDC_AODIST_SPIN: dlg->rend->aoDistance = spin->GetFVal(); break;
-            case IDC_BLADES_SPIN: dlg->rend->bladeCount = spin->GetIVal(); break;
-            }
-        }
-        return TRUE;
-    case WM_LBUTTONDOWN:
-    case WM_MOUSEMOVE:
-    case WM_LBUTTONUP:
-        if (dlg)
-            dlg->ir->RollupMouseMessage(hWnd, msg, wParam, lParam);
-        return TRUE;
-    default:
-        return FALSE;
-    }
-}
-
-static INT_PTR CALLBACK RealismDlgProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
-{
-    GPURenderParamDlg* dlg = reinterpret_cast<GPURenderParamDlg*>(GetWindowLongPtr(hWnd, GWLP_USERDATA));
-    switch (msg)
-    {
-    case WM_INITDIALOG:
-        SetWindowLongPtr(hWnd, GWLP_USERDATA, lParam);
-        return TRUE;
-    case WM_COMMAND:
-        if (dlg && HIWORD(wParam) == BN_CLICKED) dlg->RealismChanged(LOWORD(wParam), NULL);
-        return TRUE;
-    case CC_SPINNER_CHANGE:
-        if (dlg) dlg->RealismChanged(LOWORD(wParam), reinterpret_cast<ISpinnerControl*>(lParam));
-        return TRUE;
-    case WM_LBUTTONDOWN:
-    case WM_MOUSEMOVE:
-    case WM_LBUTTONUP:
-        if (dlg) dlg->ir->RollupMouseMessage(hWnd, msg, wParam, lParam);
-        return TRUE;
-    default:
-        return FALSE;
-    }
-}
-
-GPURenderParamDlg::GPURenderParamDlg(GPURenderer* r, IRendParams* i, BOOL prog)
-    : rend(r), ir(i), hPanel(NULL), hRealism(NULL)
-{
-    hPanel = ir->AddRollupPage(hInstance, MAKEINTRESOURCE(IDD_GPURENDER_PANEL),
-                               PanelDlgProc, GetString(IDS_PANEL_TITLE),
-                               reinterpret_cast<LPARAM>(this));
-    hRealism = ir->AddRollupPage(hInstance, MAKEINTRESOURCE(IDD_REALISM_PANEL), RealismDlgProc,
-                                 _T("GPU Render: Realism"), reinterpret_cast<LPARAM>(this), APPENDROLL_CLOSED);
-    rend->activeDlg = this;
-    LoadControls(prog);
-    UpdateInfo();
-}
-
-// Shows the renderer's settings in the panel (also after a preset).
-void GPURenderParamDlg::LoadControls(BOOL prog)
-{
-    LoadRealism(prog);
-    if (hPanel)
-    {
-        CheckDlgButton(hPanel, IDC_FORCE_CPU, rend->forceCPU ? BST_CHECKED : BST_UNCHECKED);
-        SetupSpinner(IDC_AA_SPIN, IDC_AA_EDIT, 1, 8, rend->aaGrid, prog);
-        SetupSpinner(IDC_DEPTH_SPIN, IDC_DEPTH_EDIT, 0, 16, rend->maxDepth, prog);
-        CheckDlgButton(hPanel, IDC_GI, rend->giEnabled ? BST_CHECKED : BST_UNCHECKED);
-        SetupSpinner(IDC_GIB_SPIN, IDC_GIB_EDIT, 1, 8, rend->giBounces, prog);
-        SetupSpinner(IDC_GIP_SPIN, IDC_GIP_EDIT, 1, 256, rend->giPaths, prog);
-        SetupSpinner(IDC_LS_SPIN, IDC_LS_EDIT, 1, 64, rend->lightSamples, prog);
-        SetupFloatSpinner(IDC_SKY_SPIN, IDC_SKY_EDIT, 0.0f, 100.0f, rend->skyMult, prog);
-        SetupFloatSpinner(IDC_NOISE_SPIN, IDC_NOISE_EDIT, 0.0f, 1.0f, rend->noiseThresh, prog, 0.001f);
-        SetupFloatSpinner(IDC_TLIMIT_SPIN, IDC_TLIMIT_EDIT, 0.0f, 100000.0f, rend->timeLimit, prog, 1.0f);
-        SetupSpinner(IDC_TEX_SPIN, IDC_TEX_EDIT, 0, 16384, rend->texLimit, prog);
-        CheckDlgButton(hPanel, IDC_TEXCOMP, rend->texCompress ? BST_CHECKED : BST_UNCHECKED);
-        if (prog) EnableWindow(GetDlgItem(hPanel, IDC_TEXCOMP), FALSE);
-        SetupFloatSpinner(IDC_EXPO_SPIN, IDC_EXPO_EDIT, -20.0f, 20.0f, rend->exposureEV, prog, 0.1f);
-        CheckDlgButton(hPanel, IDC_DENOISE, rend->denoise ? BST_CHECKED : BST_UNCHECKED);
-        SetupFloatSpinner(IDC_DN_SPIN, IDC_DN_EDIT, 0.0f, 1.0f, rend->denoiseAmt, prog, 0.01f);
-        if (prog)
-            EnableWindow(GetDlgItem(hPanel, IDC_DENOISE), FALSE);
-        CheckDlgButton(hPanel, IDC_BUCKETS, rend->bucketsAlways ? BST_CHECKED : BST_UNCHECKED);
-        if (prog)
-            EnableWindow(GetDlgItem(hPanel, IDC_BUCKETS), FALSE);
-        if (prog)
-            EnableWindow(GetDlgItem(hPanel, IDC_GI), FALSE);
-        if (prog)
-            EnableWindow(GetDlgItem(hPanel, IDC_FORCE_CPU), FALSE);
-        CheckDlgButton(hPanel, IDC_DOF, rend->dofEnabled ? BST_CHECKED : BST_UNCHECKED);
-        SetupFloatSpinner(IDC_FSTOP_SPIN, IDC_FSTOP_EDIT, 0.5f, 64.0f, rend->fStop, prog, 0.1f);
-        CheckDlgButton(hPanel, IDC_MBLUR, rend->motionBlur ? BST_CHECKED : BST_UNCHECKED);
-        SetupFloatSpinner(IDC_SHUTTER_SPIN, IDC_SHUTTER_EDIT, 0.01f, 2.0f, rend->shutter, prog, 0.05f);
-        CheckDlgButton(hPanel, IDC_CLAY, rend->clayRender ? BST_CHECKED : BST_UNCHECKED);
-        SetupFloatSpinner(IDC_AODIST_SPIN, IDC_AODIST_EDIT, 0.0f, 1000000.0f, rend->aoDistance, prog, 1.0f);
-        SetupSpinner(IDC_BLADES_SPIN, IDC_BLADES_EDIT, 0, 16, rend->bladeCount, prog);
-        if (prog) EnableWindow(GetDlgItem(hPanel, IDC_CLAY), FALSE);
-        if (prog)
-        {
-            EnableWindow(GetDlgItem(hPanel, IDC_DOF), FALSE);
-            EnableWindow(GetDlgItem(hPanel, IDC_MBLUR), FALSE);
-            EnableWindow(GetDlgItem(hPanel, IDC_PRESET_DRAFT), FALSE);
-            EnableWindow(GetDlgItem(hPanel, IDC_PRESET_PREVIEW), FALSE);
-            EnableWindow(GetDlgItem(hPanel, IDC_PRESET_FINAL), FALSE);
-            EnableWindow(GetDlgItem(hPanel, IDC_CHECK_SCENE), FALSE);
-        }
-    }
-}
-
-// Check scene: runs the export through the normal render path (with the
-// active viewport and the render size) but stops before tracing, then
-// shows what would be skipped and how much GPU memory the scene needs.
-void GPURenderParamDlg::CheckScene()
-{
-    Interface* ip = GetCOREInterface();
-    if (ip->GetProductionRenderer() != rend)
-    {
-        MessageBox(hPanel, _T("Set GPU Render as the production renderer first."), _T("GPU Render"), MB_OK);
-        return;
-    }
-    int w = ip->GetRendWidth(), h = ip->GetRendHeight();
-    if (w <= 0 || h <= 0) { w = 640; h = 480; }
-    BitmapInfo bi;
-    bi.SetWidth(w);
-    bi.SetHeight(h);
-    bi.SetType(BMM_TRUE_32);
-    bi.SetFlags(MAP_HAS_ALPHA);
-    Bitmap* bm = TheManager->Create(&bi);
-    if (!bm) return;
-    ViewExp* vpt = ip->GetActiveViewport();
-    INode* cam = vpt ? vpt->GetViewCamera() : NULL;
-    rend->checkOnly = true;
-    rend->checkReport = _T("");
-    if (ip->OpenCurRenderer(cam, vpt, RENDTYPE_NORMAL, w, h))
-    {
-        ip->CurRendererRenderFrame(ip->GetTime(), bm);
-        ip->CloseCurRenderer();
-    }
-    rend->checkOnly = false;
-    if (vpt) ip->ReleaseViewport(vpt);
-    bm->DeleteThis();
-    MessageBox(hPanel, rend->checkReport.Length() > 0 ? rend->checkReport.data() : _T("The scene check did not run."),
-               _T("GPU Render: scene check"), MB_OK | MB_ICONINFORMATION);
-}
-
-GPURenderParamDlg::~GPURenderParamDlg()
-{
-    if (rend && rend->activeDlg == this)
-        rend->activeDlg = NULL;
-    if (hPanel)
-        ir->DeleteRollupPage(hPanel);
-    if (hRealism)
-        ir->DeleteRollupPage(hRealism);
-}
-
-void GPURenderParamDlg::UpdateInfo()
-{
-    if (!hPanel)
-        return;
-    SetDlgItemText(hPanel, IDC_DEVICE, gGpu.Describe(GrDevMask()).data());
-
-    const ExportStats& st = gLast.stats;
-    TSTR s;
-    if (!gLast.valid)
-        s = _T("Nothing rendered yet.");
-    else
-        s.printf(_T("%d objects, %d tris, %d mtls, %d maps%s, %d lights%s%s\nexport %.2fs, trace %.2fs on %s"),
-                 st.objects, st.faces, st.materials, st.textures,
-                 st.envMap ? _T(" (+env)") : _T(""), st.lights,
-                 st.defaultLights ? _T(" (default)") : _T(""),
-                 st.failedMaps ? _T(", SOME MAPS SKIPPED") : _T(""),
-                 gLast.exportMs / 1000.0f, gLast.traceMs / 1000.0f, gLast.device.data());
-    if (gLast.valid && st.instances > 0)
-    {
-        TSTR inst;
-        inst.printf(_T(" (%d instances of %d meshes)"), st.instances, st.meshes);
-        s += inst;
-    }
-    if (gLast.memInfo.Length() > 0)
-    {
-        s += _T("\n");
-        s += gLast.memInfo;
-    }
-    if (gLast.error.Length() > 0)
-    {
-        s += _T("\n");
-        s += gLast.error;
-    }
-    SetDlgItemText(hPanel, IDC_INFO, s.data());
-}
-
-RendParamDlg* GPURenderer::CreateParamDialog(IRendParams* ir, BOOL prog)
-{
-    return new GPURenderParamDlg(this, ir, prog);
 }
 
 //---------------------------------------------------------------------
@@ -1104,7 +31,8 @@ RendParamDlg* GPURenderer::CreateParamDialog(IRendParams* ir, BOOL prog)
 // Max's renderers call RenderBegin on everything in the scene before
 // rendering and RenderEnd afterwards: objects and modifiers switch to their
 // render state then (TurboSmooth / MeshSmooth render iterations, Hair and
-// Fur's geometry, particle render counts, ...). Not done for ActiveShade.
+// Fur's geometry, particle render counts, ...). ActiveShade does it only for passes
+// that read shapes again (GrIRender::DoRender).
 class GrRenderStateProc : public RefEnumProc
 {
 public:
@@ -1127,7 +55,7 @@ static void GrEnumNodes(INode* n, RefEnumProc& p)
         GrEnumNodes(n->GetChildNode(i), p);
 }
 
-static void GrRenderState(INode* scene, TimeValue t, bool begin, ULONG flags = 0)
+void GrRenderState(INode* scene, TimeValue t, bool begin, ULONG flags)
 {
     GrRenderStateProc p(t, begin, flags);
     p.BeginEnumeration();
@@ -1375,6 +303,23 @@ public:
                             e[2] * k + px[2] * (1.0f - k), px[3]);
     }
 
+    // Max's exposure control (Rendering > Environment > Exposure Control), or NULL.
+    ToneOperator* SetTone(ToneOperator* op, TimeValue t, MrPhoto& photo)
+    {
+        tone = op && !op->TestAFlag(A_TONEOP_DISABLED) ? op : NULL;
+        if (!tone) return NULL;
+        Interval iv = FOREVER;
+        tone->Update(t, iv);
+        toneBG = tone->GetProcessBackground() != FALSE;
+        if (!photo.on) photo.Read(op, t);
+        mrp = photo;
+        TSTR cls;
+        tone->GetClassName(cls);
+        GrLog(_T("Exposure control: %s (physical scale %.0f%s)"), cls.data(), tone->GetPhysicalUnit(t),
+              toneBG ? _T(", background too") : _T(""));
+        return tone;
+    }
+
     void Reset() { std::fill(pushed.begin(), pushed.end(), 0); }
     // Every row has had at least one pass (so every pixel has a value).
     bool AllRowsSeen() const
@@ -1532,9 +477,12 @@ static bool SceneHasGlossy(const RtSceneData& d)
     for (size_t i = 0; i < d.materials.size(); i++)
     {
         const RtMaterial& m = d.materials[i];
-        if (m.model == RT_MODEL_PBR && (m.roughness > 0.05f || rtSlotOn(m.roughMap)))
+        if (m.model == RT_MODEL_PBR && (m.roughness > 0.05f || rtSlotOn(m.roughMap)
+                                        || ((m.flags & RT_MF_TRANSCOL) && m.transmission > 0.0f && m.transRough > 0.05f)))
             return true;
     }
+    for (size_t i = 0; i < d.matExtra.size(); i++)
+        if (d.matExtra[i].flakes > 0.0f || (d.matExtra[i].flags & RT_X_AO) || rtSlotOn(d.matExtra[i].reflGlossMap) || rtSlotOn(d.matExtra[i].refrGlossMap)) return true;
     return false;
 }
 
@@ -1546,7 +494,7 @@ static bool SceneHasGlossy(const RtSceneData& d)
 static void WriteGBuffer(Bitmap* bm, const RtScene& scene, const RtSceneData& data,
                          int width, int height, int aa, int outX, int outY, TimeValue t)
 {
-    const ULONG ours = BMM_CHAN_Z | BMM_CHAN_MTL_ID | BMM_CHAN_NODE_ID | BMM_CHAN_COVERAGE;
+    const ULONG ours = BMM_CHAN_Z | BMM_CHAN_MTL_ID | BMM_CHAN_NODE_ID | BMM_CHAN_COVERAGE | BMM_CHAN_COLOR;
     Interface* ip = GetCOREInterface();
     ULONG need = bm->ChannelsPresent() & ours;
     for (int i = 0; i < ip->NumEffects(); i++)
@@ -1561,6 +509,22 @@ static void WriteGBuffer(Bitmap* bm, const RtScene& scene, const RtSceneData& da
     UBYTE* mb = (need & BMM_CHAN_MTL_ID) ? (UBYTE*)bm->GetChannel(BMM_CHAN_MTL_ID, type) : NULL;
     WORD* nb = (need & BMM_CHAN_NODE_ID) ? (WORD*)bm->GetChannel(BMM_CHAN_NODE_ID, type) : NULL;
     UBYTE* cb = (need & BMM_CHAN_COVERAGE) ? (UBYTE*)bm->GetChannel(BMM_CHAN_COVERAGE, type) : NULL;
+    // The colour channel (Blur by ID selects by it as well): the finished picture.
+    Color24* kb = (need & BMM_CHAN_COLOR) ? (Color24*)bm->GetChannel(BMM_CHAN_COLOR, type) : NULL;
+    if (kb)
+    {
+        const int w = bm->Width();
+        std::vector<BMM_Color_64> line(w);
+        for (int y = 0; y < bm->Height(); y++)
+        {
+            if (!bm->GetPixels(0, y, w, &line[0])) continue;
+            for (int x = 0; x < w; x++)
+            {
+                Color24& c = kb[(size_t)y * w + x];
+                c.r = (BYTE)(line[x].r >> 8); c.g = (BYTE)(line[x].g >> 8); c.b = (BYTE)(line[x].b >> 8);
+            }
+        }
+    }
     if (!zb && !mb && !nb && !cb)
     {
         GrLog(_T("G-buffer: Max gave no channels to fill (effects by Object ID / Material ID will not work)"));
@@ -1588,8 +552,9 @@ static void WriteGBuffer(Bitmap* bm, const RtScene& scene, const RtSceneData& da
             if (cb) cb[q] = (UBYTE)(ep.cover[p] * 255.0f + 0.5f);
         }
     }
-    GrLog(_T("G-buffer for render effects:%s%s%s%s filled in %.2fs"), nb ? _T(" Object ID") : _T(""),
+    GrLog(_T("G-buffer for render effects:%s%s%s%s%s filled in %.2fs"), nb ? _T(" Object ID") : _T(""),
           mb ? _T(" Material ID") : _T(""), zb ? _T(" Z") : _T(""), cb ? _T(" coverage") : _T(""),
+          kb ? _T(" colour") : _T(""),
           (GetTickCount() - t0) / 1000.0f);
 }
 
@@ -1626,6 +591,31 @@ static void WriteElements(const std::vector<ElemOut>& elems, const RtScene& scen
             zMax = PbFloat(eo.el, _T("zMax"), t, 300.0f);
             if (zMax <= zMin) zMax = zMin + 1.0f;
         }
+        float velMax = 1.0f;
+        if (kind == EK_VELOCITY)
+        {
+            float most = 0.0f;
+            for (size_t p = 0; p < (size_t)width * height; p++)
+            {
+                const float* v = &aov[(p * scene.numAov + a) * 3];
+                most = rtMaxf(most, v[1] * v[1] + v[2] * v[2]);
+            }
+            most = sqrtf(most);
+            velMax = PbFloat(eo.el, _T("velocityMax"), t, 1.0f);
+            // "Update": the element's Max Velocity becomes the fastest pixel's.
+            if (PbInt(eo.el, _T("velocityOn"), t, 0) && most > 0.0f)
+            {
+                velMax = most;
+                IParamBlock2* pb = eo.el->GetParamBlock(0);
+                for (int k = 0; pb && k < pb->NumParams(); k++)
+                {
+                    ParamID id = pb->IndextoID(k);
+                    if (_tcsicmp(pb->GetParamDef(id).int_name, _T("velocityMax")) == 0) pb->SetValue(id, 0, most);
+                }
+            }
+            if (velMax <= 0.0f) velMax = 1.0f;
+            GrLog(_T("Velocity element: fastest %.1f pixels per frame, white at %.1f"), most, velMax);
+        }
         int objMode = kind == EK_OBJECTID ? PbInt(eo.el, _T("colorMode"), t, 1) : 1;
         // mr Photographic: light elements stay in the scene's physical units
         // (x physical scale / pi), as mental ray's do (measured: within 1%,
@@ -1639,8 +629,16 @@ static void WriteElements(const std::vector<ElemOut>& elems, const RtScene& scen
                 BMM_Color_fl c(0.0f, 0.0f, 0.0f, alpha);
                 if (a >= 0)
                 {
-                    const float* v = &aov[(p * RT_AOV_COUNT + a) * 3];
-                    c.r = v[0]; c.g = v[1]; c.b = v[2];
+                    const float* v = &aov[(p * scene.numAov + a) * 3];
+                    if (kind == EK_SHADOW) c.r = c.g = c.b = v[0];           // white = in shadow, as Max's element
+                    else if (kind == EK_VELOCITY)
+                    {
+                        // As Max's: 0.5 = still, 0 and 1 = the maximum velocity; up is positive.
+                        c.r = rtClamp01(0.5f + 0.5f * v[1] / velMax);
+                        c.g = rtClamp01(0.5f - 0.5f * v[2] / velMax);
+                        c.b = 0.5f;
+                    }
+                    else { c.r = v[0]; c.g = v[1]; c.b = v[2]; }
                     if (kind == EK_BACKGROUND) c.a = 1.0f;
                 }
                 else if (unlit)
@@ -1690,6 +688,180 @@ static void WriteElements(const std::vector<ElemOut>& elems, const RtScene& scen
     GrLog(_T("Render elements: %d filled in %.2fs"), (int)elems.size(), (GetTickCount() - t0) / 1000.0f);
 }
 
+// The orthographic camera that looks as the view matrix w2c does, or NULL.
+static INode* FindOrthoCamera(INode* node, const Matrix3& w2c, TimeValue t)
+{
+    if (!node) return NULL;
+    if (!node->IsRootNode())
+    {
+        Object* o = node->EvalWorldState(t).obj;
+        if (o && o->SuperClassID() == CAMERA_CLASS_ID && static_cast<CameraObject*>(o)->IsOrtho())
+        {
+            Matrix3 c = Inverse(w2c), tm = node->GetObjTMAfterWSM(t);
+            float d = 0.0f, size = 1.0f + Length(tm.GetTrans());
+            for (int r = 0; r < 3; r++) d += Length(Normalize(tm.GetRow(r)) - Normalize(c.GetRow(r)));
+            if (d < 1e-3f && Length(tm.GetTrans() - c.GetTrans()) < 1e-4f * size) return node;
+        }
+    }
+    for (int i = 0; i < node->NumberOfChildren(); i++)
+        if (INode* f = FindOrthoCamera(node->GetChildNode(i), w2c, t)) return f;
+    return NULL;
+}
+
+// Max's Render Effects (Rendering > Effects) on the finished image: like the
+// atmospheres, they are the renderer's to call.
+class EffectContext : public RenderGlobalContext
+{
+public:
+    ViewParams view;
+    ViewParams* GetViewParams() { return &view; }
+};
+class EffectProgress : public CheckAbortCallback
+{
+public:
+    RendProgressCallback* prog;
+    EffectProgress(RendProgressCallback* p) : prog(p) {}
+    BOOL Check() { return FALSE; }
+    BOOL Progress(int done, int total) { return prog && prog->Progress(done, total) != RENDPROG_CONTINUE; }
+    void SetTitle(const MCHAR* title) { if (prog) prog->SetTitle(title); }
+};
+static bool ApplyEffectSafe(Effect* e, TimeValue t, Bitmap* bm, RenderGlobalContext* gc, CheckAbortCallback* cb)
+{
+    __try { e->Apply(t, bm, gc, cb); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+    return true;
+}
+static void RunRenderEffects(Renderer* rend, const RendParams& rp, const ViewParams& vp, const RtCamera& cam,
+                             Bitmap* bm, TimeValue t, RendProgressCallback* prog)
+{
+    if (!rp.effect || rp.inMtlEdit || !rp.effect->Active(t)) return;
+    DWORD t0 = GetTickCount();
+    EffectContext gc;
+    gc.view = vp;
+    gc.renderer = rend;
+    gc.projType = cam.ortho ? PROJ_PARALLEL : PROJ_PERSPECTIVE;
+    gc.devWidth = bm->Width(); gc.devHeight = bm->Height();
+    gc.xscale = cam.xscale; gc.yscale = cam.yscale;
+    gc.xc = cam.cx; gc.yc = cam.cy;
+    gc.antialias = TRUE;
+    gc.worldToCam = vp.affineTM; gc.camToWorld = Inverse(vp.affineTM);
+    gc.nearRange = vp.nearRange; gc.farRange = vp.farRange;
+    gc.devAspect = bm->Aspect();
+    gc.frameDur = (float)rp.frameDur;
+    gc.envMap = rp.envMap;
+    gc.globalLightLevel = Color(1.0f, 1.0f, 1.0f);
+    gc.atmos = rp.atmos;
+    gc.pToneOp = rp.pToneOp;
+    gc.time = t;
+    gc.wireMode = FALSE; gc.wire_thick = 1.0f; gc.force2Side = FALSE; gc.inMtlEdit = FALSE;
+    gc.fieldRender = FALSE; gc.first_field = TRUE; gc.field_order = 0;
+    gc.objMotBlur = FALSE; gc.nBlurFrames = 0;
+    EffectProgress cb(prog);
+    bool ok = ApplyEffectSafe(rp.effect, t, bm, &gc, &cb);
+    GrLog(ok ? _T("Render effects: applied in %.2fs") : _T("Render effects: one of them FAILED - ignored (%.2fs)"),
+          (GetTickCount() - t0) / 1000.0f);
+}
+
+// Image effects and exposure control on the finished picture.
+void GPURenderer::FinishImage(std::vector<float>& rgba, int width, int height, TimeValue t, ToneOperator* tone, BitmapMonitor& mon)
+{
+    // Image effects (bloom, glare, lens, grain, filmic curve) on the finished
+    // linear image, before Max's exposure control (filmic only without one).
+    if (bloom > 0.0f || glare > 0.0f || chromatic != 0.0f || distortion != 0.0f || grain > 0.0f || (filmic && !tone))
+    {
+        DWORD tp = GetTickCount();
+        PostFxSettings pfx;
+        pfx.bloom = bloom; pfx.bloomSize = bloomSize; pfx.glare = glare; pfx.glareSpikes = glareSpikes;
+        pfx.glareAngle = glareAngle; pfx.chromatic = chromatic; pfx.distortion = distortion;
+        pfx.grain = grain; pfx.filmic = (filmic && !tone) ? 1 : 0; pfx.seed = (unsigned int)t * 2654435761U + 17u;
+        pfx.x0 = mon.cam.winX0; pfx.y0 = mon.cam.winY0; pfx.inv = mon.cam.winInv > 0.0f ? mon.cam.winInv : 1.0f;
+        pfx.fullW = mon.cam.fullW; pfx.fullH = mon.cam.fullH;
+        PostEffects(&rgba[0], width, height, pfx);
+        std::vector<unsigned char> all(height, 1);
+        mon.Reset();
+        mon.Update(&rgba[0], &all[0], height);
+        GrLog(_T("Image effects: bloom %.3f, glare %.3f (%d spikes), lens %.3f / %.3f, grain %.2f, filmic %s - %.2fs"),
+              bloom, glare, glareSpikes, chromatic, distortion, grain,
+              filmic ? (tone ? _T("off (exposure control in use)") : _T("on")) : _T("off"), (GetTickCount() - tp) / 1000.0f);
+    }
+
+    // Exposure controls that measure the image do it now, on the finished
+    // render; then the frame buffer is filled again with the final mapping.
+    if (tone)
+    {
+        GrToneContext ctx(tone, &rgba[0], width, height, viewParams);
+        if (!tone->BuildMaps(t, ctx))
+            GrLog(_T("Exposure control: could not measure the image - using its current settings"));
+        else if (ctx.samples > 0)
+            GrLog(_T("Exposure control: measured %d pixels"), ctx.samples);
+        std::vector<unsigned char> all(height, 1);
+        mon.Reset();
+        mon.Update(&rgba[0], &all[0], height);
+    }
+}
+
+//---------------------------------------------------------------------
+// Light mixer
+//---------------------------------------------------------------------
+GrMixer gMixer;
+extern __declspec(dllimport) BOOL ExecuteMAXScriptScript(MCHAR* s, BOOL quietErrors, FPValue* fpv);   // maxscrpt.lib
+
+void GrMixer::Mix(std::vector<float>& out) const
+{
+    out = rgba;
+    const size_t np = (size_t)w * h;
+    const int n = (int)names.size();
+    const float rest = mult[RT_MAX_GROUPS];
+    for (size_t p = 0; p < np; p++)
+        for (int c = 0; c < 3; c++)
+        {
+            float v = rgba[p * 4 + c] * rest;
+            for (int g = 0; g < n; g++) v += (mult[g] - rest) * lights[(p * n + g) * 3 + c];
+            out[p * 4 + c] = rgba[p * 4 + c] >= 0.0f && v < 0.0f ? 0.0f : v;
+        }
+}
+
+bool GrRemix()
+{
+    Renderer* r = GetCOREInterface()->GetCurrentRenderer();
+    if (gMixer.w <= 0 || !r || r->ClassID() != GPURENDER_CLASS_ID) return false;
+    gMixer.apply = true;
+    FPValue v;
+    TSTR s;
+    s.printf(_T("(render outputWidth:%d outputHeight:%d vfb:on quiet:true; 1)"), gMixer.w, gMixer.h);
+    BOOL ok = ExecuteMAXScriptScript(s, TRUE, &v);
+    gMixer.apply = false;
+    return ok != FALSE;
+}
+
+int GrMixToLights()
+{
+    int n = 0;
+    const TimeValue t = GetCOREInterface()->GetTime();
+    std::set<Object*> done;
+    if (gMixer.w <= 0) return 0;
+    theHold.Begin();
+    for (size_t g = 0; g < gMixer.nodes.size(); g++)
+    {
+        if (gMixer.mult[g] == 1.0f || !gMixer.nodes[g]) continue;
+        // (The light may have been deleted since: look for it by name.)
+        INode* node = GetCOREInterface()->GetINodeByName(TSTR(gMixer.names[g].c_str()).data());
+        if (node != gMixer.nodes[g]) continue;
+        Object* obj = node->EvalWorldState(t).obj;
+        Object* base = node->GetObjectRef() ? node->GetObjectRef()->FindBaseObject() : obj;
+        if (!base || base->SuperClassID() != LIGHT_CLASS_ID || !done.insert(base).second) continue;
+        LightObject* lo = static_cast<LightObject*>(base);
+        float a = lo->GetIntensity(t);
+        lo->SetIntensity(t, a * gMixer.mult[g]);
+        if (fabsf(lo->GetIntensity(t) - a * gMixer.mult[g]) > 1e-3f * (1.0f + fabsf(a))) continue;
+        gMixer.mult[g] = 1.0f;
+        n++;
+    }
+    theHold.Accept(_T("Light mixer"));
+    if (n > 0) { gMixer.w = gMixer.h = 0; GetCOREInterface()->RedrawViews(t); }      // the kept images no longer fit
+    return n;
+}
+
 int GPURenderer::Render(TimeValue t, Bitmap* tobm, FrameRendParams& frp, HWND hwnd,
                         RendProgressCallback* prog, ViewParams* vp)
 {
@@ -1701,6 +873,33 @@ int GPURenderer::Render(TimeValue t, Bitmap* tobm, FrameRendParams& frp, HWND hw
         return 0;
     lastError = _T("");
     lastMemInfo = _T("");
+
+    // The light mixer, "Mix again": no tracing, only the kept images summed anew.
+    if (gMixer.apply)
+    {
+        gMixer.apply = false;
+        if (gMixer.w == bmW && gMixer.h == bmH)
+        {
+            DWORD tm = GetTickCount();
+            GrLogOpen();
+            std::vector<float> img;
+            gMixer.Mix(img);
+            BitmapMonitor mon(tobm, prog, bmW, bmH);
+            MrPhoto photo;
+            ToneOperator* tone = mon.SetTone(RP.pToneOp, t, photo);
+            ViewParams v;
+            MakeCamera(ViewFromCameraNode(viewNode, t, bmW, v) ? v : viewParams, bmW, bmH, tobm->Aspect(), mon.cam);
+            std::vector<unsigned char> all(bmH, 1);
+            mon.Update(&img[0], &all[0], bmH);
+            FinishImage(img, bmW, bmH, t, tone, mon);
+            GrLog(_T("Light mixer: mixed again in %.2fs%s"), (GetTickCount() - tm) / 1000.0f,
+                  RP.effect && RP.effect->Active(t) ? _T(" (without Render Effects: they need a full render)") : _T(""));
+            GrLogClose();
+            tobm->RefreshWindow();
+            return 1;
+        }
+        GrLog(_T("Light mixer: the size changed since the last render - rendering again"));
+    }
 
     // The full frame, and the part of it this render covers:
     //   region - a rectangle of the full frame, into the same place in the bitmap
@@ -1745,11 +944,27 @@ int GPURenderer::Render(TimeValue t, Bitmap* tobm, FrameRendParams& frp, HWND hw
     // the viewport parameters given to Open().
     ViewParams view;
     if (vp)
+    {
+        // For an orthographic camera Max leaves the zoom at 1: take the camera's.
         view = *vp;
+        ViewParams c;
+        if (view.projType == PROJ_PARALLEL && ViewFromCameraNode(viewNode, t, fullW, c) && c.projType == PROJ_PARALLEL)
+            view.zoom = c.zoom;
+    }
     else if (!ViewFromCameraNode(viewNode, t, fullW, view))
         view = viewParams;
 
     GrLogOpen();
+    // An orthographic camera arrives as a plain parallel view, without its size:
+    // look for it.
+    if (!viewNode && view.projType == PROJ_PARALLEL)
+        if (INode* cam = FindOrthoCamera(sceneNode, view.affineTM, t))
+        {
+            viewNode = cam;
+            ViewParams c;
+            if (ViewFromCameraNode(cam, t, fullW, c)) { view.zoom = c.zoom; view.nearRange = c.nearRange; view.farRange = c.farRange; }
+            GrLog(_T("Orthographic camera \"%s\""), cam->GetName());
+        }
     if (isRegion || isCrop || isBlowup)
         GrLog(_T("%s: pixels %d,%d - %d,%d of %d x %d, output %d x %d"),
               isRegion ? _T("Region") : (isCrop ? _T("Crop") : _T("Blowup")),
@@ -1778,7 +993,20 @@ int GPURenderer::Render(TimeValue t, Bitmap* tobm, FrameRendParams& frp, HWND hw
     in.pixelAspect  = tobm->Aspect();
     in.defLights    = defLights.empty() ? NULL : &defLights[0];
     in.numDefLights = (int)defLights.size();
-    in.shutter      = motionBlur ? (shutter < 0.01f ? 0.01f : (shutter > 2.0f ? 2.0f : shutter)) : 0.0f;
+    in.gi           = giEnabled != FALSE;
+    in.fireLight    = fireLight;
+    in.lightMixer   = lightMixer && !RP.inMtlEdit && !keepExport;
+    // The Velocity element needs the motion even with motion blur off.
+    bool wantVel = false, wantShadow = false;
+    if (IRenderElementMgr* mgr = RP.GetRenderElementMgr())
+        for (int i = 0; mgr->GetElementsActive() && i < mgr->NumRenderElements(); i++)
+        {
+            IRenderElement* el = mgr->GetRenderElement(i);
+            const int k = el && el->IsEnabled() ? ElementKind(el) : -1;
+            wantVel = wantVel || k == EK_VELOCITY;
+            wantShadow = wantShadow || k == EK_SHADOW;
+        }
+    in.shutter      = motionBlur ? (shutter < 0.01f ? 0.01f : (shutter > 2.0f ? 2.0f : shutter)) : (wantVel ? 1.0f : 0.0f);
     in.clay         = clayRender != FALSE;
     // Animation: from the second frame since Open, keep each object's
     // triangles and BVH and reuse them while its shape is unchanged (Max's
@@ -1812,7 +1040,8 @@ int GPURenderer::Render(TimeValue t, Bitmap* tobm, FrameRendParams& frp, HWND hw
     // moving render camera blurs everything.
     if (in.shutter > 0.0f)
     {
-        data.motionBlur = lastStats.moving > 0 ? 1 : 0;
+        data.motionBlur = motionBlur && lastStats.moving > 0 ? 1 : 0;
+        data.velScale = 1.0f / in.shutter;
         TimeValue half = (TimeValue)(in.shutter * 0.5f * GetTicksPerFrame() + 0.5f);
         ViewParams v0, v1;
         if (!vp && viewNode && half > 0 && ViewFromCameraNode(viewNode, t - half, fullW, v0)
@@ -1830,10 +1059,23 @@ int GPURenderer::Render(TimeValue t, Bitmap* tobm, FrameRendParams& frp, HWND hw
                 c.row0 = c0.row0; c.row1 = c0.row1; c.row2 = c0.row2; c.trans = c0.trans;
                 c.row0b = c1.row0; c.row1b = c1.row1; c.row2b = c1.row2; c.transb = c1.trans;
                 c.moving = 1;
-                data.motionBlur = 1;
+                data.motionBlur = motionBlur ? 1 : 0;
                 GrLog(_T("Motion blur: the camera moves %.1f units during the shutter"), rtLength(c0.trans - c1.trans));
             }
         }
+    }
+
+    // 360 degree picture: all around the camera (or the view's own position).
+    if (panorama > 0)
+    {
+        RtCamera& c = data.cam;
+        c.pano = panorama > 1 ? 2 : 1;
+        c.eyeDist = eyeDistance > 0.0f ? eyeDistance : 65.0f / (float)GetMasterScale(UNITS_MILLIMETERS);
+        c.ortho = 0;
+        c.pixelSpread = 6.28318530718f / c.fullW;
+        float ratio = c.fullW / rtMaxf(c.fullH, 1.0f), want = panorama > 1 ? 1.0f : 2.0f;
+        GrLog(_T("360 degree picture%s%s"), panorama > 1 ? _T(", one per eye") : _T(""),
+              fabsf(ratio - want) > 0.01f ? (panorama > 1 ? _T(" - NOTE: players expect a square size, e.g. 4096 x 4096") : _T(" - NOTE: viewers expect twice as wide as high, e.g. 4096 x 2048")) : _T(""));
     }
 
     // Render only the window: shift and scale the camera.
@@ -1860,6 +1102,12 @@ int GPURenderer::Render(TimeValue t, Bitmap* tobm, FrameRendParams& frp, HWND hw
         Object* camObj = camNode ? camNode->EvalWorldState(t).obj : NULL;
         CameraObject* co = (camObj && camObj->SuperClassID() == CAMERA_CLASS_ID)
                            ? static_cast<CameraObject*>(camObj) : NULL;
+        if (co && co->GetManualClip())
+        {
+            data.cam.clipNear = rtMaxf(co->GetClipDist(t, CAM_HITHER_CLIP), 0.0f);
+            data.cam.clipFar = rtMaxf(co->GetClipDist(t, CAM_YON_CLIP), data.cam.clipNear + 1e-3f);
+            GrLog(_T("Camera: clipping planes at %.1f and %.1f units"), data.cam.clipNear, data.cam.clipFar);
+        }
         TSTR camCls;
         if (camObj) camObj->GetClassName(camCls);
         if (camObj && _tcsnicmp(camCls.data(), _T("VRay"), 4) == 0)
@@ -2006,6 +1254,12 @@ int GPURenderer::Render(TimeValue t, Bitmap* tobm, FrameRendParams& frp, HWND hw
         }
     }
 
+    data.extra = (wantShadow ? RT_EXTRA_SHADOW : 0) | (wantVel ? RT_EXTRA_VELOCITY : 0);
+    for (size_t i = 0; i < data.matExtra.size(); i++)
+        if (data.matExtra[i].flags & RT_X_INKLINES) data.extra |= RT_EXTRA_INK;
+    if (in.lightMixer) needAov = true;
+    else data.lightGroups = 0;
+
     DWORD t1 = GetTickCount();
     lastExportMs = t1 - t0;
 
@@ -2057,6 +1311,24 @@ int GPURenderer::Render(TimeValue t, Bitmap* tobm, FrameRendParams& frp, HWND hw
         return 1;
     }
 
+    // Top, Front, ... and User views show everything along their direction,
+    // also what lies behind the view's own origin: start the rays behind it.
+    if (data.cam.ortho && !viewNode && data.sceneMax.x >= data.sceneMin.x)
+    {
+        RtCamera& c = data.cam;
+        RtVec3 lo = data.sceneMin - c.trans, hi = data.sceneMax - c.trans, n = c.row2;
+        float behind = rtMaxf(lo.x * n.x, hi.x * n.x) + rtMaxf(lo.y * n.y, hi.y * n.y) + rtMaxf(lo.z * n.z, hi.z * n.z);
+        if (behind > 0.0f) c.trans = c.trans + n * (behind + 1000.0f * data.eps);
+    }
+    // Subsurface scattering much finer than the scene (under 1/5000 of it) looks
+    // like a plain diffuse surface, and its steps would be shorter than the rays' offset.
+    // (Negative: a mental ray material, which scatters with Global Illumination only.)
+    for (size_t i = 0; i < data.materials.size(); i++)
+        if (data.materials[i].sssRadius < 0.0f) data.materials[i].sssRadius = giEnabled ? -data.materials[i].sssRadius : 0.0f;
+    for (size_t i = 0; i < data.materials.size(); i++)
+        if (data.materials[i].sssRadius > 0.0f && data.materials[i].sssRadius < 20.0f * data.eps)
+            data.materials[i].sssRadius = 0.0f;
+
     // --- Trace ---
     const int aa = aaGrid < 1 ? 1 : (aaGrid > 8 ? 8 : aaGrid);
     data.maxDepth = maxDepth < 0 ? 0 : (maxDepth > 16 ? 16 : maxDepth);
@@ -2074,14 +1346,26 @@ int GPURenderer::Render(TimeValue t, Bitmap* tobm, FrameRendParams& frp, HWND hw
             GrLog(_T("Ambient occlusion element: rays %.1f units long%s"), data.aoDist,
                   aoDistance > 0.0f ? _T("") : _T(" (5% of the scene)"));
         }
+    if (data.cam.pano) { data.cam.lensRadius = 0.0f; data.cam.clipNear = data.cam.clipFar = 0.0f; }
+    // Outlines: width in pixels, creases sharper than the angle.
+    data.inkWidth = 0.0f;
+    if (outlines && outlineWidth > 0.0f)
+    {
+        data.inkWidth = outlineWidth;
+        data.inkCos = outlineAngle >= 179.0f ? -2.0f : cosf(outlineAngle * 3.14159265f / 180.0f);
+        data.inkColor = rtV(((outlineColor >> 16) & 255) / 255.0f, ((outlineColor >> 8) & 255) / 255.0f, (outlineColor & 255) / 255.0f);
+        GrLog(_T("Outlines: %.1f pixels, creases from %.0f degrees"), outlineWidth, outlineAngle);
+    }
     // Realism options (see the option table).
     data.sampler = lowNoise ? 1 : 0;
     if (lowNoise) GrLog(_T("Low-noise sampling on"));
     data.cloudCover = 0.0f;
-    if (cloudCover > 0.0f && cloudTop > cloudBase + 1.0f)
+    if (cloudCover > 0.0f)
     {
         data.cloudCover = cloudCover > 1.0f ? 1.0f : cloudCover;
-        data.cloudBase = cloudBase; data.cloudTop = cloudTop;
+        // (either way round, at least 10 m thick)
+        data.cloudBase = rtMinf(cloudBase, cloudTop);
+        data.cloudTop = rtMaxf(rtMaxf(cloudBase, cloudTop), data.cloudBase + 10.0f);
         data.cloudSize = cloudSize > 10.0f ? cloudSize : 10.0f;
         data.cloudDensity = 0.02f * cloudDensity;
         data.cloudMetres = (float)GetMasterScale(UNITS_METERS);
@@ -2094,7 +1378,7 @@ int GPURenderer::Render(TimeValue t, Bitmap* tobm, FrameRendParams& frp, HWND hw
                 data.cloudSunCol = data.lights[i].color;
                 data.cloudSunDir = -data.lights[i].dir;
             }
-        GrLog(_T("Clouds: %.0f%% cover, %.0f to %.0f m (1 unit = %.4g m), sun %s"), data.cloudCover * 100.0f, cloudBase, cloudTop,
+        GrLog(_T("Clouds: %.0f%% cover, %.0f to %.0f m (1 unit = %.4g m), sun %s"), data.cloudCover * 100.0f, data.cloudBase, data.cloudTop,
               data.cloudMetres, rtMax3(data.cloudSunCol) > 0.0f ? _T("from the brightest directional light") : _T("not found: lit by the sky only"));
     }
     data.giMaxBounces = (giEnabled && giMaxBounces > data.giBounces) ? (giMaxBounces > 32 ? 32 : giMaxBounces) : 0;
@@ -2110,11 +1394,16 @@ int GPURenderer::Render(TimeValue t, Bitmap* tobm, FrameRendParams& frp, HWND hw
         GrLog(giEnabled ? _T("Scattering medium: density %.4g per unit, albedo %.2f, g %.2f, reaches %.1f units")
                         : _T("Scattering medium: needs GI on (ignored) %.4g %.2f %.2f %.1f"),
               mediumDensity, mediumAlbedo, data.mediumG, data.mediumMaxDist);
-    bool multiPath = giEnabled || glossy || data.motionBlur || data.aoDist > 0.0f;
+    // (Smoke is sampled at random too.)
+    bool multiPath = giEnabled || glossy || data.motionBlur || data.aoDist > 0.0f || !data.volumes.empty();
     data.pathsPerSample = multiPath ? (giPaths < 1 ? 1 : giPaths) : 1;
     data.lightSamples = lightSamples < 1 ? 1 : lightSamples;
     data.lightPicks = lightPicks < 0 ? 0 : lightPicks;
-    if (data.lightPicks > 0 && (int)data.lights.size() > 2 * data.lightPicks)
+    data.BuildLightTree();
+    if (!data.lightTree.empty())
+        GrLog(_T("Many lights: %d lights in a light tree, %d picked per shading point, %d distant ones always"),
+              (int)data.lights.size(), data.lightPicks > 0 ? data.lightPicks : 8, (int)data.lightDistant.size());
+    else if (data.lightPicks > 0 && (int)data.lights.size() > 2 * data.lightPicks)
         GrLog(_T("Many lights: %d lights, up to %d shadow-tested per shading point (chosen by their brightness there)"),
               (int)data.lights.size(), data.lightPicks);
     data.skyMult = skyMult;
@@ -2135,7 +1424,9 @@ int GPURenderer::Render(TimeValue t, Bitmap* tobm, FrameRendParams& frp, HWND hw
         level *= rtMax3(data.exposure);
         data.sampleClamp = multiPath ? 10.0f * rtMaxf(1.0f, level) : 0.0f;
         data.indirectClamp = 0.0f;
-        if (clampBounce && multiPath)
+        if (clampBounce && multiPath && in.lightMixer)
+            GrLog(_T("Light mixer: the firefly clamp works on whole samples (not on bounce light only)"));
+        else if (clampBounce && multiPath)
         {
             data.indirectClamp = data.sampleClamp;
             data.sampleClamp = 0.0f;
@@ -2146,7 +1437,7 @@ int GPURenderer::Render(TimeValue t, Bitmap* tobm, FrameRendParams& frp, HWND hw
     if (glossy && !giEnabled)
         GrLog(_T("Glossy materials: %d paths per sample with GI off"), data.pathsPerSample);
     std::vector<float> rgba((size_t)width * height * 4, 0.0f);
-    std::vector<float> aov(needAov ? (size_t)width * height * RT_AOV_COUNT * 3 : 0, 0.0f);
+    std::vector<float> aov(needAov ? (size_t)width * height * data.View().numAov * 3 : 0, 0.0f);
     data.aaScale = 1.0f / aa;
     // Animation with the denoiser (frames after the first of one render
     // session): when the camera moves, each frame gets its own noise
@@ -2192,22 +1483,8 @@ int GPURenderer::Render(TimeValue t, Bitmap* tobm, FrameRendParams& frp, HWND hw
         gSaveScenePath = _T("");
     }
     BitmapMonitor mon(tobm, prog, width, height, outX, outY);
-    // Max's exposure control (Rendering > Environment > Exposure Control).
-    ToneOperator* tone = RP.pToneOp;
-    if (tone && tone->TestAFlag(A_TONEOP_DISABLED)) tone = NULL;
-    if (tone)
-    {
-        Interval iv = FOREVER;
-        tone->Update(t, iv);
-        mon.tone = tone;
-        mon.toneBG = tone->GetProcessBackground();
-        mon.mrp = mrPhoto;
-        mon.cam = data.cam;
-        TSTR cls;
-        tone->GetClassName(cls);
-        GrLog(_T("Exposure control: %s (physical scale %.0f%s)"), cls.data(), tone->GetPhysicalUnit(t),
-              mon.toneBG ? _T(", background too") : _T(""));
-    }
+    mon.cam = data.cam;
+    ToneOperator* tone = mon.SetTone(RP.pToneOp, t, mrPhoto);
 
     bool aborted = false;
     bool done = false;
@@ -2216,8 +1493,40 @@ int GPURenderer::Render(TimeValue t, Bitmap* tobm, FrameRendParams& frp, HWND hw
     std::vector<int> beUsed;
     std::vector<unsigned> beMask;
     const int nBe = (!forceCPU && gGpu.Available()) ? gGpu.Split(devMask, beUsed, beMask) : 0;
+    // Another PC renders (internal testing); if it can't, this one does.
+    const std::string remote = keepExport || RP.inMtlEdit || forceCPU ? std::string() : GrRemoteFolder();
+    if (!remote.empty())
+    {
+        if (prog) prog->SetTitle(_T("GPU Render: tracing on the other PC"));
+        GrcOptions opt;
+        memset(&opt, 0, sizeof(opt));
+        opt.bucketMode = bucketsAlways ? 1 : 0;
+        opt.aov = needAov ? &aov[0] : NULL;
+        opt.timeLimit = timeLimit;
+        opt.wavefront = wavefront ? 1 : 0;
+        GrcRenderStats gs;
+        memset(&gs, 0, sizeof(gs));
+        char err[512] = { 0 };
+        DWORD tr = GetTickCount();
+        int r = grRemoteRender(remote, scene, width, height, aa, noiseThresh, opt, &rgba[0], GpuProgress, &mon, err, sizeof(err), &gs);
+        if (r == GRC_ERROR)
+        {
+            GrLog(_T("Remote rendering (%hs): %hs - rendering here"), remote.c_str(), err);
+            std::fill(rgba.begin(), rgba.end(), 0.0f);
+            std::fill(aov.begin(), aov.end(), 0.0f);
+            mon.Reset();
+        }
+        else
+        {
+            GrLog(_T("Remote rendering (%hs): %.2fs with the copying"), remote.c_str(), (GetTickCount() - tr) / 1000.0f);
+            aborted = r == GRC_ABORTED;
+            pathsTaken = gs.samplesTaken;
+            lastDevice = _T("the other PC's GPU");
+            done = true;
+        }
+    }
     // The queue: GPUs on several back ends, the CPU joining, or asked for.
-    const bool useQueue = nBe > 0 && (nBe > 1 || gDevCpu || workQueue);
+    const bool useQueue = !done && nBe > 0 && (nBe > 1 || gDevCpu || workQueue);
     if (useQueue)
     {
         if (prog)
@@ -2347,7 +1656,7 @@ int GPURenderer::Render(TimeValue t, Bitmap* tobm, FrameRendParams& frp, HWND hw
             done = true;
         }
     }
-    else if (nBe == 1)
+    else if (nBe == 1 && !done)
     {
         if (prog)
             prog->SetTitle(_T("GPU Render: tracing on GPU"));
@@ -2360,7 +1669,44 @@ int GPURenderer::Render(TimeValue t, Bitmap* tobm, FrameRendParams& frp, HWND hw
         opt.aov = needAov ? &aov[0] : NULL;
         opt.timeLimit = timeLimit;
         opt.wavefront = wavefront ? 1 : 0;
+        // Continue a stopped render: its state, if it was this same scene and view.
+        GrcState state;
+        memset(&state, 0, sizeof(state));
+        const std::string pfile = GrProgressFile();
+        const int perPixel = rtSamplesPerPixel(scene, aa);
+        const bool keep = keepProgress && !keepExport && !RP.inMtlEdit && !bucketsAlways;
+        if (keep)
+        {
+            const GrKey key = grSceneKey(scene, width, height, aa, noiseThresh, needAov);
+            bool have = gProgress.key == key && gProgress.w == width && gProgress.h == height;
+            if (!have) have = gProgress.Load(pfile.c_str(), key, width, height, needAov ? scene.numAov : 0);
+            if (have)
+            {
+                state.loaded = 1;
+                GrLog(_T("Continuing the stopped render of this scene, %.0f%% of it is done"), gProgress.Percent(perPixel));
+            }
+            else gProgress.Size(width, height, needAov ? scene.numAov : 0);
+            gProgress.key = key;
+            state.accum = &gProgress.accum[0]; state.lumSq = &gProgress.lumSq[0]; state.count = &gProgress.count[0];
+            state.aov = needAov ? &gProgress.aov[0] : NULL;
+            opt.state = &state;
+        }
         int r = gGpu.RenderOn(beUsed[0], beMask[0], scene, width, height, aa, noiseThresh, opt, &rgba[0], GpuProgress, &mon, err, gs);
+        if (keep)
+        {
+            if (state.saved && (r == GRC_ABORTED || gs.timedOut) && gProgress.Percent(perPixel) < 99.99)
+            {
+                bool ok = !pfile.empty() && gProgress.Save(pfile.c_str());
+                GrLog(_T("%s at %.0f%%: render this scene again to continue%s"), gs.timedOut ? _T("Time limit") : _T("Stopped"),
+                      gProgress.Percent(perPixel), ok ? _T(" (kept on disk too)") : _T(" (until Max closes)"));
+            }
+            else
+            {
+                if (r != GRC_ERROR && !state.saved) GrLog(_T("Continue later: not possible for this render (buckets)"));
+                gProgress.Clear();
+                if (r == GRC_OK) DeleteFileA(pfile.c_str());
+            }
+        }
         pathsTaken = gs.samplesTaken;
         if (gs.freeMB > 0.0)
         {
@@ -2433,25 +1779,31 @@ int GPURenderer::Render(TimeValue t, Bitmap* tobm, FrameRendParams& frp, HWND hw
             if (needAov)
             {
                 std::vector<float> tmp((size_t)width * height * 4);
-                const int dn[] = { RT_AOV_DIFFUSE, RT_AOV_SPECULAR, RT_AOV_REFLECT, RT_AOV_REFRACT, RT_AOV_LIGHTING, RT_AOV_AO };
-                for (int k = 0; k < 6; k++)
+                std::vector<int> dn;
+                const int std_[] = { RT_AOV_DIFFUSE, RT_AOV_SPECULAR, RT_AOV_REFLECT, RT_AOV_REFRACT, RT_AOV_LIGHTING, RT_AOV_AO };
+                dn.assign(std_, std_ + 6);
+                if (data.extra & RT_EXTRA_SHADOW) dn.push_back(RT_AOV_EXTRA);
+                for (int g = 0; g < data.lightGroups; g++) dn.push_back(RT_AOV_GROUPS + g);
+                for (size_t k = 0; k < dn.size(); k++)
                 {
-                    bool wanted = false;
+                    bool wanted = dn[k] >= RT_AOV_EXTRA;
+                    const bool shadow = dn[k] == RT_AOV_EXTRA;      // (its y and z are the velocity)
                     for (size_t e = 0; e < elems.size(); e++) wanted = wanted || ElementAov(elems[e].kind) == dn[k];
                     if (!wanted) continue;
                     const size_t np = (size_t)width * height;
                     for (size_t p = 0; p < np; p++)
                     {
-                        const float* a = &aov[(p * RT_AOV_COUNT + dn[k]) * 3];
-                        tmp[p * 4 + 0] = a[0]; tmp[p * 4 + 1] = a[1]; tmp[p * 4 + 2] = a[2]; tmp[p * 4 + 3] = 1.0f;
+                        const float* a = &aov[(p * scene.numAov + dn[k]) * 3];
+                        tmp[p * 4 + 0] = a[0]; tmp[p * 4 + 1] = a[shadow ? 0 : 1]; tmp[p * 4 + 2] = a[shadow ? 0 : 2]; tmp[p * 4 + 3] = 1.0f;
                     }
                     TSTR e2;
                     if (!(onGpu && gGpu.Denoise(&tmp[0], guide, denoiseAmt, e2)))
                         DenoiseImage(&tmp[0], guide, denoiseAmt);
                     for (size_t p = 0; p < np; p++)
                     {
-                        float* a = &aov[(p * RT_AOV_COUNT + dn[k]) * 3];
-                        a[0] = tmp[p * 4 + 0]; a[1] = tmp[p * 4 + 1]; a[2] = tmp[p * 4 + 2];
+                        float* a = &aov[(p * scene.numAov + dn[k]) * 3];
+                        a[0] = tmp[p * 4 + 0];
+                        if (!shadow) { a[1] = tmp[p * 4 + 1]; a[2] = tmp[p * 4 + 2]; }
                     }
                 }
             }
@@ -2475,42 +1827,41 @@ int GPURenderer::Render(TimeValue t, Bitmap* tobm, FrameRendParams& frp, HWND hw
         }
     }
 
-    // Image effects (bloom, glare, lens, grain, filmic curve) on the finished
-    // linear image, before Max's exposure control (filmic only without one).
-    if (whole && (bloom > 0.0f || glare > 0.0f || chromatic != 0.0f || distortion != 0.0f || grain > 0.0f || (filmic && !tone)))
+    // Light mixer: keep the images, and show the mix set in the panel.
+    if (in.lightMixer && whole && width == bmW && height == bmH)
     {
-        DWORD tp = GetTickCount();
-        PostFxSettings pfx;
-        pfx.bloom = bloom; pfx.bloomSize = bloomSize; pfx.glare = glare; pfx.glareSpikes = glareSpikes;
-        pfx.glareAngle = glareAngle; pfx.chromatic = chromatic; pfx.distortion = distortion;
-        pfx.grain = grain; pfx.filmic = (filmic && !tone) ? 1 : 0; pfx.seed = (unsigned int)t * 2654435761U + 17u;
-        PostEffects(&rgba[0], width, height, pfx);
-        std::vector<unsigned char> all(height, 1);
-        mon.Reset();
-        mon.Update(&rgba[0], &all[0], height);
-        GrLog(_T("Image effects: bloom %.3f, glare %.3f (%d spikes), lens %.3f / %.3f, grain %.2f, filmic %s - %.2fs"),
-              bloom, glare, glareSpikes, chromatic, distortion, grain,
-              filmic ? (tone ? _T("off (exposure control in use)") : _T("on")) : _T("off"), (GetTickCount() - tp) / 1000.0f);
+        const size_t np = (size_t)width * height;
+        const int n = data.lightGroups;
+        const bool same = gMixer.names == data.groupNames;
+        gMixer.w = width; gMixer.h = height;
+        gMixer.names = data.groupNames;
+        gMixer.nodes.clear();
+        for (int g = 0; g < n; g++) gMixer.nodes.push_back(static_cast<INode*>(data.groupNodes[g]));
+        if (!same) for (int g = 0; g <= RT_MAX_GROUPS; g++) gMixer.mult[g] = 1.0f;
+        gMixer.rgba = rgba;
+        gMixer.lights.resize(np * n * 3);
+        for (size_t p = 0; p < np; p++)
+            for (int k = 0; k < n * 3; k++)
+                gMixer.lights[p * n * 3 + k] = aov[(p * scene.numAov + RT_AOV_GROUPS) * 3 + k];
+        GrLog(_T("Light mixer: %d light image(s) kept, %.0f MB%s"), n, (gMixer.lights.size() + gMixer.rgba.size()) * 4.0 / 1048576.0,
+              gMixer.Changed() ? _T("; shown with the brightnesses set in the mixer") : _T(""));
+        if (gMixer.Changed())
+        {
+            gMixer.Mix(rgba);
+            std::vector<unsigned char> all(height, 1);
+            mon.Reset();
+            mon.Update(&rgba[0], &all[0], height);
+        }
     }
-
-    // Exposure controls that measure the image do it now, on the finished
-    // render; then the frame buffer is filled again with the final mapping.
-    if (tone && whole)
-    {
-        GrToneContext ctx(tone, &rgba[0], width, height, viewParams);
-        if (!tone->BuildMaps(t, ctx))
-            GrLog(_T("Exposure control: could not measure the image - using its current settings"));
-        else if (ctx.samples > 0)
-            GrLog(_T("Exposure control: measured %d pixels"), ctx.samples);
-        std::vector<unsigned char> all(height, 1);
-        mon.Reset();
-        mon.Update(&rgba[0], &all[0], height);
-    }
+    if (whole) FinishImage(rgba, width, height, t, tone, mon);
 
     if (!elems.empty() && whole)
         WriteElements(elems, scene, data, aov, rgba, width, height, aa, outX, outY, t);
     if (whole)
+    {
         WriteGBuffer(tobm, scene, data, width, height, aa, outX, outY, t);
+        if (!aborted) RunRenderEffects(this, RP, view, data.cam, tobm, t, prog);
+    }
 
     lastTraceMs = GetTickCount() - t1;
     if (pathsTaken > 0.0 && lastTraceMs > 0)
@@ -2550,204 +1901,6 @@ int GPURenderer::Render(TimeValue t, Bitmap* tobm, FrameRendParams& frp, HWND hw
     return aborted ? 0 : 1;
 }
 
-//---------------------------------------------------------------------
-// Save / load
-//---------------------------------------------------------------------
-#define CHUNK_FORCE_CPU 0x0100
-#define CHUNK_AA_GRID   0x0110
-#define CHUNK_MAX_DEPTH 0x0120
-#define CHUNK_GI        0x0130
-#define CHUNK_GI_BOUNCE 0x0140
-#define CHUNK_GI_PATHS  0x0150
-#define CHUNK_LIGHT_SMP 0x0160
-#define CHUNK_SKY_MULT  0x0170
-#define CHUNK_NOISE     0x0180
-#define CHUNK_TEX_LIMIT 0x0190
-#define CHUNK_BUCKETS   0x01A0
-#define CHUNK_EXPOSURE  0x01B0
-#define CHUNK_DENOISE   0x01C0
-#define CHUNK_DN_AMT    0x01D0
-#define CHUNK_DOF       0x01E0
-#define CHUNK_FSTOP     0x01F0
-#define CHUNK_MBLUR     0x0200
-#define CHUNK_SHUTTER   0x0210
-#define CHUNK_TEXCOMP   0x0220
-#define CHUNK_CLAY      0x0230
-#define CHUNK_AODIST    0x0240
-#define CHUNK_BLADES    0x0250
-#define CHUNK_TLIMIT    0x0260
-#define CHUNK_LPICKS    0x0270
-#define CHUNK_CAUSTICS  0x0280
-#define CHUNK_CPHOTONS  0x0290
-#define CHUNK_CRADIUS   0x02A0
-#define CHUNK_POSTFX    0x02B0      // image effects: 8 floats + 2 ints
-#define CHUNK_REALISM   0x02C0      // roulette, aerial, medium: 6 floats + 2 ints
-#define CHUNK_REALISM2  0x02D0      // sampling, clamp, clouds: 6 floats + 4 ints
-
-static void SaveInt(ISave* isave, USHORT id, int v)
-{
-    ULONG nb;
-    isave->BeginChunk(id);
-    isave->Write(&v, sizeof(v), &nb);
-    isave->EndChunk();
-}
-
-IOResult GPURenderer::Save(ISave* isave)
-{
-    SaveInt(isave, CHUNK_FORCE_CPU, forceCPU);
-    SaveInt(isave, CHUNK_AA_GRID, aaGrid);
-    SaveInt(isave, CHUNK_MAX_DEPTH, maxDepth);
-    SaveInt(isave, CHUNK_GI, giEnabled);
-    SaveInt(isave, CHUNK_GI_BOUNCE, giBounces);
-    SaveInt(isave, CHUNK_GI_PATHS, giPaths);
-    SaveInt(isave, CHUNK_LIGHT_SMP, lightSamples);
-    SaveInt(isave, CHUNK_LPICKS, lightPicks);
-    SaveInt(isave, CHUNK_CAUSTICS, caustics);
-    SaveInt(isave, CHUNK_CPHOTONS, causticPhotons);
-    {
-        ULONG nb;
-        float pf[8] = { bloom, bloomSize, glare, glareAngle, chromatic, distortion, grain, 0.0f };
-        int pi[2] = { glareSpikes, filmic };
-        isave->BeginChunk(CHUNK_POSTFX);
-        isave->Write(pf, sizeof(pf), &nb);
-        isave->Write(pi, sizeof(pi), &nb);
-        isave->EndChunk();
-    }
-    {
-        ULONG nb;
-        float rf[6] = { aerialDist, mediumDensity, mediumAlbedo, mediumG, mediumMaxDist, 0.0f };
-        int ri[2] = { giMaxBounces, 0 };
-        isave->BeginChunk(CHUNK_REALISM);
-        isave->Write(rf, sizeof(rf), &nb);
-        isave->Write(ri, sizeof(ri), &nb);
-        isave->EndChunk();
-        float cf[6] = { cloudCover, cloudBase, cloudTop, cloudSize, cloudDensity, 0.0f };
-        int ci[4] = { lowNoise, clampBounce, cloudSeed, 0 };
-        isave->BeginChunk(CHUNK_REALISM2);
-        isave->Write(cf, sizeof(cf), &nb);
-        isave->Write(ci, sizeof(ci), &nb);
-        isave->EndChunk();
-    }
-    {
-        ULONG nb;
-        isave->BeginChunk(CHUNK_CRADIUS);
-        isave->Write(&causticRadius, sizeof(causticRadius), &nb);
-        isave->EndChunk();
-    }
-    SaveInt(isave, CHUNK_TEX_LIMIT, texLimit);
-    SaveInt(isave, CHUNK_BUCKETS, bucketsAlways);
-    SaveInt(isave, CHUNK_DENOISE, denoise);
-    SaveInt(isave, CHUNK_DOF, dofEnabled);
-    SaveInt(isave, CHUNK_MBLUR, motionBlur);
-    SaveInt(isave, CHUNK_TEXCOMP, texCompress);
-    SaveInt(isave, CHUNK_CLAY, clayRender);
-    SaveInt(isave, CHUNK_BLADES, bladeCount);
-    {
-        ULONG nb;
-        isave->BeginChunk(CHUNK_SKY_MULT);
-        isave->Write(&skyMult, sizeof(skyMult), &nb);
-        isave->EndChunk();
-        isave->BeginChunk(CHUNK_NOISE);
-        isave->Write(&noiseThresh, sizeof(noiseThresh), &nb);
-        isave->EndChunk();
-        isave->BeginChunk(CHUNK_TLIMIT);
-        isave->Write(&timeLimit, sizeof(timeLimit), &nb);
-        isave->EndChunk();
-        isave->BeginChunk(CHUNK_EXPOSURE);
-        isave->Write(&exposureEV, sizeof(exposureEV), &nb);
-        isave->EndChunk();
-        isave->BeginChunk(CHUNK_DN_AMT);
-        isave->Write(&denoiseAmt, sizeof(denoiseAmt), &nb);
-        isave->EndChunk();
-        isave->BeginChunk(CHUNK_FSTOP);
-        isave->Write(&fStop, sizeof(fStop), &nb);
-        isave->EndChunk();
-        isave->BeginChunk(CHUNK_SHUTTER);
-        isave->Write(&shutter, sizeof(shutter), &nb);
-        isave->EndChunk();
-        isave->BeginChunk(CHUNK_AODIST);
-        isave->Write(&aoDistance, sizeof(aoDistance), &nb);
-        isave->EndChunk();
-    }
-    return IO_OK;
-}
-
-IOResult GPURenderer::Load(ILoad* iload)
-{
-    ULONG nb;
-    IOResult res;
-    while (IO_OK == (res = iload->OpenChunk()))
-    {
-        int v = 0;
-        switch (iload->CurChunkID())
-        {
-        case CHUNK_FORCE_CPU: if (iload->Read(&v, sizeof(v), &nb) == IO_OK) forceCPU = v; break;
-        case CHUNK_AA_GRID:   if (iload->Read(&v, sizeof(v), &nb) == IO_OK) aaGrid = v; break;
-        case CHUNK_MAX_DEPTH: if (iload->Read(&v, sizeof(v), &nb) == IO_OK) maxDepth = v; break;
-        case CHUNK_GI:        if (iload->Read(&v, sizeof(v), &nb) == IO_OK) giEnabled = v; break;
-        case CHUNK_GI_BOUNCE: if (iload->Read(&v, sizeof(v), &nb) == IO_OK) giBounces = v; break;
-        case CHUNK_GI_PATHS:  if (iload->Read(&v, sizeof(v), &nb) == IO_OK) giPaths = v; break;
-        case CHUNK_LIGHT_SMP: if (iload->Read(&v, sizeof(v), &nb) == IO_OK) lightSamples = v; break;
-        case CHUNK_LPICKS:    if (iload->Read(&v, sizeof(v), &nb) == IO_OK) lightPicks = v; break;
-        case CHUNK_CAUSTICS:  if (iload->Read(&v, sizeof(v), &nb) == IO_OK) caustics = v; break;
-        case CHUNK_CPHOTONS:  if (iload->Read(&v, sizeof(v), &nb) == IO_OK) causticPhotons = v; break;
-        case CHUNK_CRADIUS:   iload->Read(&causticRadius, sizeof(causticRadius), &nb); break;
-        case CHUNK_POSTFX:
-        {
-            float pf[8];
-            int pi[2];
-            if (iload->Read(pf, sizeof(pf), &nb) == IO_OK && iload->Read(pi, sizeof(pi), &nb) == IO_OK)
-            {
-                bloom = pf[0]; bloomSize = pf[1]; glare = pf[2]; glareAngle = pf[3];
-                chromatic = pf[4]; distortion = pf[5]; grain = pf[6];
-                glareSpikes = pi[0]; filmic = pi[1];
-            }
-            break;
-        }
-        case CHUNK_REALISM2:
-        {
-            float cf[6];
-            int ci[4];
-            if (iload->Read(cf, sizeof(cf), &nb) == IO_OK && iload->Read(ci, sizeof(ci), &nb) == IO_OK)
-            {
-                cloudCover = cf[0]; cloudBase = cf[1]; cloudTop = cf[2]; cloudSize = cf[3]; cloudDensity = cf[4];
-                lowNoise = ci[0]; clampBounce = ci[1]; cloudSeed = ci[2];
-            }
-            break;
-        }
-        case CHUNK_REALISM:
-        {
-            float rf[6];
-            int ri[2];
-            if (iload->Read(rf, sizeof(rf), &nb) == IO_OK && iload->Read(ri, sizeof(ri), &nb) == IO_OK)
-            {
-                aerialDist = rf[0]; mediumDensity = rf[1]; mediumAlbedo = rf[2]; mediumG = rf[3];
-                mediumMaxDist = rf[4]; giMaxBounces = ri[0];
-            }
-            break;
-        }
-        case CHUNK_SKY_MULT:  iload->Read(&skyMult, sizeof(skyMult), &nb); break;
-        case CHUNK_NOISE:     iload->Read(&noiseThresh, sizeof(noiseThresh), &nb); break;
-        case CHUNK_TLIMIT:    iload->Read(&timeLimit, sizeof(timeLimit), &nb); break;
-        case CHUNK_TEX_LIMIT: if (iload->Read(&v, sizeof(v), &nb) == IO_OK) texLimit = v; break;
-        case CHUNK_BUCKETS:   if (iload->Read(&v, sizeof(v), &nb) == IO_OK) bucketsAlways = v; break;
-        case CHUNK_EXPOSURE:  iload->Read(&exposureEV, sizeof(exposureEV), &nb); break;
-        case CHUNK_DENOISE:   if (iload->Read(&v, sizeof(v), &nb) == IO_OK) denoise = v; break;
-        case CHUNK_DN_AMT:    iload->Read(&denoiseAmt, sizeof(denoiseAmt), &nb); break;
-        case CHUNK_DOF:       if (iload->Read(&v, sizeof(v), &nb) == IO_OK) dofEnabled = v; break;
-        case CHUNK_FSTOP:     iload->Read(&fStop, sizeof(fStop), &nb); break;
-        case CHUNK_MBLUR:     if (iload->Read(&v, sizeof(v), &nb) == IO_OK) motionBlur = v; break;
-        case CHUNK_TEXCOMP:   if (iload->Read(&v, sizeof(v), &nb) == IO_OK) texCompress = v; break;
-        case CHUNK_CLAY:      if (iload->Read(&v, sizeof(v), &nb) == IO_OK) clayRender = v; break;
-        case CHUNK_AODIST:    iload->Read(&aoDistance, sizeof(aoDistance), &nb); break;
-        case CHUNK_BLADES:    if (iload->Read(&v, sizeof(v), &nb) == IO_OK) bladeCount = v; break;
-        case CHUNK_SHUTTER:   iload->Read(&shutter, sizeof(shutter), &nb); break;
-        }
-        iload->CloseChunk();
-    }
-    return IO_OK;
-}
-
 void GPURenderer::Close(HWND hwnd, RendProgressCallback* prog)
 {
     if (renderBegun && sceneNode)
@@ -2772,637 +1925,6 @@ void GPURenderer::Close(HWND hwnd, RendProgressCallback* prog)
     }
     framesSinceOpen = 0;
 }
-
-//---------------------------------------------------------------------
-// ActiveShade (interactive rendering). Max asks the renderer for
-// IInteractiveRender; while a session is open GPU Render watches the
-// scene (references to every node: moves, object, modifier, material and
-// light edits), the time and the viewport's view, and re-renders: first a
-// quick pass (1 sample per pixel, 1 path, denoised), then, once nothing
-// changes, a pass with the panel's settings. Renders run on Max's main
-// thread from a 100 ms timer. Not watched: Environment / exposure /
-// render settings - use ActiveShade's render button after changing those.
-//---------------------------------------------------------------------
-// ActiveShade activity log: %TEMP%\gpurender_activeshade.txt, one line per
-// event (what asked for an update, each pass and how long it took).
-static void GrIrNote(const TCHAR* fmt, ...)
-{
-    TCHAR path[MAX_PATH];
-    DWORD n = GetTempPath(MAX_PATH, path);
-    if (n == 0 || n > MAX_PATH - 40) return;
-    _tcscat(path, _T("gpurender_activeshade.txt"));
-    FILE* f = _tfopen(path, _T("a"));
-    if (!f) return;
-    _ftprintf(f, _T("%10u "), GetTickCount());
-    va_list a;
-    va_start(a, fmt);
-    _vftprintf(f, fmt, a);
-    va_end(a);
-    _ftprintf(f, _T("\n"));
-    fclose(f);
-}
-
-class GrSceneWatch : public ReferenceMaker
-{
-public:
-    // Every node, then every material on them (a material edit does not
-    // reach the node's dependents).
-    std::vector<RefTargetHandle> nodes;
-    bool* dirty;
-    bool* restale;
-    const bool* busy;
-    GrSceneWatch(bool* d, bool* r, const bool* b) : dirty(d), restale(r), busy(b) {}
-    ~GrSceneWatch() { DeleteAllRefs(); }
-    int NumRefs() { return (int)nodes.size(); }
-    RefTargetHandle GetReference(int i) { return i >= 0 && i < (int)nodes.size() ? nodes[i] : NULL; }
-    void SetReference(int i, RefTargetHandle r) { if (i >= 0 && i < (int)nodes.size()) nodes[i] = r; }
-    RefResult NotifyRefChanged(Interval, RefTargetHandle target, PartID& part, RefMessage msg)
-    {
-        if (*busy) return REF_SUCCEED;           // our own export touching the scene
-        // Object cache: a node whose shape (or mapping) changed is exported again.
-        if (msg == REFMSG_CHANGE && target && target->SuperClassID() == BASENODE_CLASS_ID
-            && (part & (PART_GEOM | PART_TOPO | PART_TEXMAP | PART_VERTCOLOR | PART_DISP_APPROX)))
-            gGeomDirty.insert(static_cast<INode*>(target));
-        if (msg == REFMSG_TARGET_DELETED || msg == REFMSG_SUBANIM_STRUCTURE_CHANGED) gGeomDirtyAll = true;
-        if (msg == REFMSG_CHANGE && (part & ~(PART_DISPLAY | PART_SELECT)) == 0) return REF_SUCCEED;
-        if (msg == REFMSG_CHANGE || msg == REFMSG_TARGET_DELETED || msg == REFMSG_NODE_MATERIAL_CHANGED
-            || msg == REFMSG_SUBANIM_STRUCTURE_CHANGED || msg == REFMSG_NODE_RENDERING_PROP_CHANGED)
-        {
-            if (!*dirty) GrIrNote(_T("change: message 0x%x, part 0x%x"), (unsigned)msg, (unsigned)part);
-            *dirty = true;
-        }
-        if (msg == REFMSG_NODE_MATERIAL_CHANGED) *restale = true;   // watch the new material
-        return REF_SUCCEED;
-    }
-    static void Collect(INode* n, std::vector<INode*>& all)
-    {
-        for (int i = 0; n && i < n->NumberOfChildren(); i++)
-        {
-            all.push_back(n->GetChildNode(i));
-            Collect(n->GetChildNode(i), all);
-        }
-    }
-    void Watch(INode* root)
-    {
-        DeleteAllRefs();
-        std::vector<INode*> all;
-        Collect(root, all);
-        std::vector<RefTargetHandle> refs(all.begin(), all.end());
-        for (size_t i = 0; i < all.size(); i++)
-        {
-            Mtl* m = all[i]->GetMtl();
-            if (m && std::find(refs.begin() + all.size(), refs.end(), (RefTargetHandle)m) == refs.end()) refs.push_back(m);
-        }
-        nodes.assign(refs.size(), (RefTargetHandle)NULL);
-        for (size_t i = 0; i < refs.size(); i++) ReplaceReference((int)i, refs[i]);
-    }
-};
-
-class GrIRender : public IInteractiveRender, public RedrawViewsCallback
-{
-public:
-    GPURenderer* rend;
-    HWND owner;
-    IIRenderMgr* mgr;
-    Bitmap* bmp;
-    INode* scene;
-    bool useViewNode;
-    INode* viewNode;
-    ViewExp* vpt;
-    Box2 region;
-    std::vector<DefaultLight> defl;
-    IRenderProgressCallback* prog;
-    GrSceneWatch* watch;
-    bool dirty, refine, busy, restale, session;
-    UINT_PTR timer;
-    DWORD doneAt;                 // when the last pass finished
-    Matrix3 lastTM; float lastFov; BOOL lastPersp; TimeValue lastT;
-    static GrIRender* sActive;    // the open session (the timer finds it)
-
-    GrIRender(GPURenderer* r) : rend(r), owner(NULL), mgr(NULL), bmp(NULL), scene(NULL), useViewNode(false),
-        viewNode(NULL), vpt(NULL), prog(NULL), watch(NULL), dirty(false), refine(false), busy(false),
-        restale(false), session(false), timer(0), doneAt(0), lastTM(1), lastFov(0.0f), lastPersp(TRUE), lastT(0) {}
-    ~GrIRender() { EndSession(); }
-
-    void BeginSession()
-    {
-        if (session) return;
-        session = true;
-        sActive = this;
-        watch = new GrSceneWatch(&dirty, &restale, &busy);
-        GeomCacheClear();
-        restale = true; dirty = true;
-        RegisterNotification(NodesChanged, this, NOTIFY_SCENE_ADDED_NODE);
-        RegisterNotification(NodesChanged, this, NOTIFY_SCENE_POST_DELETED_NODE);
-        RegisterNotification(NodesChanged, this, NOTIFY_FILE_POST_OPEN);
-        RegisterNotification(NodesChanged, this, NOTIFY_SYSTEM_POST_RESET);
-        GetCOREInterface()->RegisterRedrawViewsCallback(this);
-        timer = SetTimer(NULL, 0, 100, TimerProc);
-    }
-    void EndSession()
-    {
-        if (!session) return;
-        session = false;
-        if (timer) KillTimer(NULL, timer);
-        timer = 0;
-        GetCOREInterface()->UnRegisterRedrawViewsCallback(this);
-        UnRegisterNotification(NodesChanged, this, NOTIFY_SCENE_ADDED_NODE);
-        UnRegisterNotification(NodesChanged, this, NOTIFY_SCENE_POST_DELETED_NODE);
-        UnRegisterNotification(NodesChanged, this, NOTIFY_FILE_POST_OPEN);
-        UnRegisterNotification(NodesChanged, this, NOTIFY_SYSTEM_POST_RESET);
-        delete watch;
-        watch = NULL;
-        RtBvhCacheClear();
-        GeomCacheClear();
-        rend->kept = RtSceneData(); rend->keptValid = false;
-        if (sActive == this) sActive = NULL;
-    }
-    static void NodesChanged(void* param, NotifyInfo*)
-    {
-        GrIRender* ir = static_cast<GrIRender*>(param);
-        if (!ir->dirty) GrIrNote(_T("change: objects added or deleted"));
-        ir->restale = true; ir->dirty = true;
-        gGeomDirtyAll = true;
-    }
-    static void CALLBACK TimerProc(HWND, UINT, UINT_PTR, DWORD)
-    {
-        if (sActive) sActive->Tick();
-    }
-    // Viewport redraws: the view or the time may have changed.
-    void proc(Interface* ip)
-    {
-        if (busy || !session) return;
-        TimeValue t = ip->GetTime();
-        // Time: objects whose shape is animated are read again (the cache
-        // checks each object's validity); transforms are always read.
-        if (t != lastT) { lastT = t; dirty = true; GrIrNote(_T("change: time")); }
-        if (useViewNode || !vpt) return;
-        Matrix3 tm; vpt->GetAffineTM(tm);
-        BOOL persp = vpt->IsPerspView();
-        float fov = vpt->GetFOV();
-        if (!(tm == lastTM) || persp != lastPersp || fov != lastFov) { lastTM = tm; lastPersp = persp; lastFov = fov; dirty = true; GrIrNote(_T("change: view")); }
-    }
-    void Tick()
-    {
-        if (busy || !session || !bmp || !scene) return;
-        if (restale && watch) { busy = true; watch->Watch(scene); busy = false; restale = false; }
-        if (dirty) { dirty = false; DoRender(true); refine = true; }
-        // The full pass waits half a second, so the quick pass is shown and
-        // Max takes input first (another change means another quick pass).
-        else if (refine && GetTickCount() - doneAt > 500) { refine = false; DoRender(false); }
-    }
-    void DoRender(bool quick)
-    {
-        busy = true;
-        Interface* ip = GetCOREInterface();
-        TimeValue t = ip->GetTime();
-        lastT = t;
-        RendParams rp;
-        rp.rendType = RENDTYPE_NORMAL;
-        rp.width = bmp->Width(); rp.height = bmp->Height();
-        rp.frameDur = GetTicksPerFrame();
-        rp.envMap = ip->GetUseEnvironmentMap() ? ip->GetEnvironmentMap() : NULL;
-        ToneOperatorInterface* toi = static_cast<ToneOperatorInterface*>(GetCOREInterface(TONE_OPERATOR_INTERFACE));
-        rp.pToneOp = toi ? toi->GetToneOperator() : NULL;
-        FrameRendParams frp;
-        Interval iv = FOREVER;
-        Point3 amb = ip->GetAmbient(t, iv), bg = ip->GetBackGround(t, iv);
-        frp.ambient = Color(amb.x, amb.y, amb.z);
-        frp.background = Color(bg.x, bg.y, bg.z);
-        frp.regxmin = 0; frp.regymin = 0; frp.regxmax = rp.width - 1; frp.regymax = rp.height - 1;
-        frp.blowupCenter = Point2(0.5f, 0.5f); frp.blowupFactor = Point2(1.0f, 1.0f);
-        INode* vnode = useViewNode ? viewNode : NULL;
-        ViewParams vp;
-        bool haveVp = false;
-        if (!vnode && vpt)
-        {
-            vpt->GetAffineTM(vp.affineTM);
-            vp.prevAffineTM = vp.affineTM;
-            vp.hither = 0.0f; vp.yon = 1e30f; vp.distance = 1.0f;
-            vp.nearRange = 0.0f; vp.farRange = 1e30f;
-            vp.fov = vpt->GetFOV();
-            if (vpt->IsPerspView()) { vp.projType = PROJ_PERSPECTIVE; vp.zoom = 1.0f; }
-            else
-            {
-                // Parallel: the viewport's width in world units, from its
-                // left and right edges (GetVPWorldWidth isn't that).
-                GraphicsWindow* gw = vpt->getGW();
-                int w = gw ? gw->getWinSizeX() : 400, h = gw ? gw->getWinSizeY() : 300;
-                IPoint2 a(0, h / 2), b(w, h / 2);
-                float ww = Length(vpt->MapScreenToView(b, -1.0f) - vpt->MapScreenToView(a, -1.0f));
-                vp.projType = PROJ_PARALLEL;
-                vp.zoom = (ww > 0.0f ? ww : 400.0f) / 400.0f;    // Max's VIEW_DEFAULT_WIDTH
-            }
-            lastTM = vp.affineTM; lastPersp = vpt->IsPerspView(); lastFov = vp.fov;
-            haveVp = true;
-        }
-        // Quick pass: the panel's settings, cut down.
-        int aa = rend->aaGrid, paths = rend->giPaths, ls = rend->lightSamples;
-        float noise = rend->noiseThresh; BOOL dn = rend->denoise;
-        if (quick) { rend->aaGrid = 1; rend->giPaths = 1; rend->lightSamples = 1; rend->noiseThresh = 0.0f; rend->denoise = TRUE; }
-        rend->sceneNode = scene;
-        rend->viewNode = vnode;
-        rend->RP = rp;
-        rend->defLights = defl;
-        rend->history = TemporalHistory();
-        if (haveVp) rend->viewParams = vp;
-        rend->keepExport = true;
-        rend->reuseExport = !quick;      // the full pass follows a quick pass of the same scene
-        if (prog) prog->SetIRenderTitle(quick ? _T("GPU Render ActiveShade (quick)") : _T("GPU Render ActiveShade"));
-        // No progress callback: ActiveShade's own one swallows the keys and
-        // clicks made while rendering (they reach Max afterwards instead).
-        DWORD t0 = GetTickCount();
-        GrIrNote(_T("%s pass: start (%d x %d)"), quick ? _T("quick") : _T("full"), rp.width, rp.height);
-        // Max's notifications around the pass, as Scanline's ActiveShade sends them
-        // (Hair and Fur builds its hairs then); changes they cause are ignored (busy).
-        BroadcastNotification(NOTIFY_PRE_RENDER, (void*)&rp);
-        rend->Render(t, bmp, frp, owner, NULL, haveVp ? &vp : NULL);
-        BroadcastNotification(NOTIFY_POST_RENDER);
-        GrIrNote(_T("%s pass: rendered in %u ms (export %u, trace %u)"), quick ? _T("quick") : _T("full"),
-                 GetTickCount() - t0, rend->lastExportMs, rend->lastTraceMs);
-        if (quick)
-        {
-            // Keep the quick pass's log (the full pass overwrites gpurender_log.txt).
-            TCHAR a[MAX_PATH], b[MAX_PATH];
-            DWORD n = GetTempPath(MAX_PATH, a);
-            if (n > 0 && n < MAX_PATH - 40)
-            {
-                _tcscpy(b, a);
-                _tcscat(a, _T("gpurender_log.txt"));
-                _tcscat(b, _T("gpurender_log_activeshade_quick.txt"));
-                CopyFile(a, b, FALSE);
-            }
-        }
-        rend->aaGrid = aa; rend->giPaths = paths; rend->lightSamples = ls; rend->noiseThresh = noise; rend->denoise = dn;
-        rend->history = TemporalHistory();
-        rend->keepExport = rend->reuseExport = false;
-        if (!quick) { rend->kept = RtSceneData(); rend->keptValid = false; }   // free it
-        if (mgr)
-        {
-            mgr->UpdateDisplay();
-            if (mgr->GetHWnd()) UpdateWindow(mgr->GetHWnd());
-        }
-        doneAt = GetTickCount();
-        GrIrNote(_T("  shown (%u ms after the start)"), doneAt - t0);
-        busy = false;
-    }
-
-    void SetOwnerWnd(HWND h) { owner = h; }
-    HWND GetOwnerWnd() const { return owner; }
-    void SetIIRenderMgr(IIRenderMgr* m) { mgr = m; }
-    IIRenderMgr* GetIIRenderMgr(IIRenderMgr*) const { return mgr; }
-    void SetBitmap(Bitmap* b) { bmp = b; dirty = true; }
-    Bitmap* GetBitmap(Bitmap*) const { return bmp; }
-    void SetSceneINode(INode* n) { scene = n; restale = true; dirty = true; }
-    INode* GetSceneINode() const { return scene; }
-    void SetUseViewINode(bool b) { useViewNode = b; dirty = true; }
-    bool GetUseViewINode() const { return useViewNode; }
-    void SetViewINode(INode* n) { viewNode = n; dirty = true; }
-    INode* GetViewINode() const { return viewNode; }
-    void SetViewExp(ViewExp* v) { vpt = v; dirty = true; }
-    ViewExp* GetViewExp() const { return vpt; }
-    void SetRegion(const Box2& r) { region = r; }
-    const Box2& GetRegion() const { return region; }
-    void SetDefaultLights(DefaultLight* l, int n) { defl.assign(l, l + (l ? n : 0)); }
-    const DefaultLight* GetDefaultLights(int& n) const { n = (int)defl.size(); return defl.empty() ? NULL : &defl[0]; }
-    void SetProgressCallback(IRenderProgressCallback* p) { prog = p; }
-    const IRenderProgressCallback* GetProgressCallback() const { return prog; }
-    // Max's render button: render now (quick, then the full pass).
-    void Render(Bitmap* b)
-    {
-        if (b) bmp = b;
-        if (busy || !bmp || !scene) { dirty = true; return; }
-        if (restale && watch) { busy = true; watch->Watch(scene); busy = false; restale = false; }
-        dirty = false;
-        DoRender(true);
-        refine = true;
-    }
-    ULONG GetNodeHandle(int, int) { return 0; }
-    bool GetScreenBBox(Box2&, INode*) { return false; }
-    ActionTableId GetActionTableId() { return 0; }
-    ActionCallback* GetActionCallback() { return NULL; }
-    // Only while a pass runs: a pending update must not block a normal
-    // render (Max refuses it as "possible recursion").
-    BOOL IsRendering() { return busy; }
-};
-GrIRender* GrIRender::sActive = NULL;
-
-void* GrIRenderInterface(GPURenderer* r, GrIRender*& ir)
-{
-    if (!ir) ir = new GrIRender(r);
-    return static_cast<IInteractiveRender*>(ir);
-}
-void GrIRenderDelete(GrIRender* ir) { delete ir; }
-
-//---------------------------------------------------------------------
-// MAXScript access to the panel settings: a core interface "GPURender".
-//   GPURender.setOption "gi" true      -- sets the current renderer's option
-//   GPURender.getOption "gi"           -- its value (on/off as 1/0)
-//   GPURender.optionNames()            -- all names
-//   GPURender.setFogMap 1 1 someMap    -- Fog #1's colour (1) or opacity (2)
-//                                         map, which MAXScript cannot set
-// Works on the current production renderer when it is GPU Render.
-//---------------------------------------------------------------------
-struct GrOption
-{
-    const TCHAR* name;
-    int   GPURenderer::* i;     // int / BOOL setting, or NULL
-    float GPURenderer::* f;     // float setting, or NULL
-    float lo, hi;               // the panel's limits
-};
-
-static const GrOption kGrOptions[] =
-{
-    { _T("renderOnCPU"),      &GPURenderer::forceCPU,      NULL, 0, 1 },
-    { _T("antialiasing"),     &GPURenderer::aaGrid,        NULL, 1, 8 },
-    { _T("maxDepth"),         &GPURenderer::maxDepth,      NULL, 0, 16 },
-    { _T("areaLightSamples"), &GPURenderer::lightSamples,  NULL, 1, 64 },
-    { _T("manyLightPicks"),   &GPURenderer::lightPicks,    NULL, 0, 64 },
-    { _T("wavefront"),        &GPURenderer::wavefront,     NULL, 0, 1 },
-    { _T("workQueue"),        &GPURenderer::workQueue,     NULL, 0, 1 },
-    { _T("caustics"),         &GPURenderer::caustics,      NULL, 0, 1 },
-    { _T("causticPhotons"),   &GPURenderer::causticPhotons, NULL, 10000, 50000000 },
-    { _T("causticRadius"),    NULL, &GPURenderer::causticRadius, 0, 1000000 },
-    { _T("gi"),               &GPURenderer::giEnabled,     NULL, 0, 1 },
-    { _T("giBounces"),        &GPURenderer::giBounces,     NULL, 1, 8 },
-    { _T("giPaths"),          &GPURenderer::giPaths,       NULL, 1, 256 },
-    { _T("skyMultiplier"),    NULL, &GPURenderer::skyMult,       0, 100 },
-    { _T("noiseThreshold"),   NULL, &GPURenderer::noiseThresh,   0, 1 },
-    { _T("timeLimit"),        NULL, &GPURenderer::timeLimit,     0, 100000 },
-    { _T("maxTextureSize"),   &GPURenderer::texLimit,      NULL, 0, 16384 },
-    { _T("compressTextures"), &GPURenderer::texCompress,   NULL, 0, 1 },
-    { _T("bucketsAlways"),    &GPURenderer::bucketsAlways, NULL, 0, 1 },
-    { _T("exposure"),         NULL, &GPURenderer::exposureEV,    -20, 20 },
-    { _T("denoise"),          &GPURenderer::denoise,       NULL, 0, 1 },
-    { _T("denoiseStrength"),  NULL, &GPURenderer::denoiseAmt,    0, 1 },
-    { _T("dof"),              &GPURenderer::dofEnabled,    NULL, 0, 1 },
-    { _T("fStop"),            NULL, &GPURenderer::fStop,         0.5f, 64 },
-    { _T("apertureBlades"),   &GPURenderer::bladeCount,    NULL, 0, 16 },
-    { _T("motionBlur"),       &GPURenderer::motionBlur,    NULL, 0, 1 },
-    { _T("shutter"),          NULL, &GPURenderer::shutter,       0.01f, 2 },
-    { _T("clay"),             &GPURenderer::clayRender,    NULL, 0, 1 },
-    { _T("aoDistance"),       NULL, &GPURenderer::aoDistance,    0, 1000000 },
-    { _T("bloom"),            NULL, &GPURenderer::bloom,         0, 0.5f },
-    { _T("bloomSize"),        NULL, &GPURenderer::bloomSize,     0.1f, 10 },
-    { _T("glare"),            NULL, &GPURenderer::glare,         0, 0.5f },
-    { _T("glareSpikes"),      &GPURenderer::glareSpikes,   NULL, 2, 16 },
-    { _T("glareAngle"),       NULL, &GPURenderer::glareAngle,    -180, 180 },
-    { _T("chromaticAberration"), NULL, &GPURenderer::chromatic,  -0.05f, 0.05f },
-    { _T("lensDistortion"),   NULL, &GPURenderer::distortion,    -0.5f, 0.5f },
-    { _T("filmGrain"),        NULL, &GPURenderer::grain,         0, 1 },
-    { _T("filmic"),           &GPURenderer::filmic,        NULL, 0, 1 },
-    { _T("giMaxBounces"),     &GPURenderer::giMaxBounces,  NULL, 0, 32 },
-    { _T("aerialDistance"),   NULL, &GPURenderer::aerialDist,    0, 10000000 },
-    { _T("mediumDensity"),    NULL, &GPURenderer::mediumDensity, 0, 10 },
-    { _T("mediumAlbedo"),     NULL, &GPURenderer::mediumAlbedo,  0, 1 },
-    { _T("mediumAnisotropy"), NULL, &GPURenderer::mediumG,       -0.95f, 0.95f },
-    { _T("mediumDistance"),   NULL, &GPURenderer::mediumMaxDist, 0, 10000000 },
-    { _T("lowNoiseSampling"), &GPURenderer::lowNoise,      NULL, 0, 1 },
-    { _T("clampBounceOnly"),  &GPURenderer::clampBounce,   NULL, 0, 1 },
-    { _T("cloudCover"),       NULL, &GPURenderer::cloudCover,    0, 1 },
-    { _T("cloudBase"),        NULL, &GPURenderer::cloudBase,     0, 20000 },
-    { _T("cloudTop"),         NULL, &GPURenderer::cloudTop,      10, 25000 },
-    { _T("cloudSize"),        NULL, &GPURenderer::cloudSize,     50, 50000 },
-    { _T("cloudDensity"),     NULL, &GPURenderer::cloudDensity,  0.01f, 10 },
-    { _T("cloudSeed"),        &GPURenderer::cloudSeed,     NULL, 0, 1000 },
-};
-
-static GPURenderer* CurrentGpuRenderer()
-{
-    Renderer* r = GetCOREInterface()->GetCurrentRenderer();
-    return (r && r->ClassID() == GPURENDER_CLASS_ID) ? static_cast<GPURenderer*>(r) : NULL;
-}
-
-static const GrOption* FindOption(const TCHAR* name)
-{
-    for (int k = 0; k < sizeof(kGrOptions) / sizeof(kGrOptions[0]); k++)
-        if (name && _tcsicmp(name, kGrOptions[k].name) == 0) return &kGrOptions[k];
-    return NULL;
-}
-
-// The realism rollup: each control edits the MAXScript option of that name;
-// the panel shows value x mul (percent, haze per 1000 units).
-struct GrRealismItem { int id, edit; const TCHAR* option; float mul, scale; };   // edit 0: check box
-static const GrRealismItem kRealism[] =
-{
-    { IDC_R_FILMIC, 0, _T("filmic"), 1.0f, 1.0f },
-    { IDC_R_BLOOM_SPIN, IDC_R_BLOOM_EDIT, _T("bloom"), 100.0f, 0.1f },
-    { IDC_R_BLSIZE_SPIN, IDC_R_BLSIZE_EDIT, _T("bloomSize"), 1.0f, 0.05f },
-    { IDC_R_GLARE_SPIN, IDC_R_GLARE_EDIT, _T("glare"), 100.0f, 0.1f },
-    { IDC_R_GLSPIKE_SPIN, IDC_R_GLSPIKE_EDIT, _T("glareSpikes"), 1.0f, 1.0f },
-    { IDC_R_GLANG_SPIN, IDC_R_GLANG_EDIT, _T("glareAngle"), 1.0f, 1.0f },
-    { IDC_R_GRAIN_SPIN, IDC_R_GRAIN_EDIT, _T("filmGrain"), 100.0f, 1.0f },
-    { IDC_R_CHROM_SPIN, IDC_R_CHROM_EDIT, _T("chromaticAberration"), 100.0f, 0.01f },
-    { IDC_R_DISTORT_SPIN, IDC_R_DISTORT_EDIT, _T("lensDistortion"), 100.0f, 0.1f },
-    { IDC_R_LDS, 0, _T("lowNoiseSampling"), 1.0f, 1.0f },
-    { IDC_R_CLAMPI, 0, _T("clampBounceOnly"), 1.0f, 1.0f },
-    { IDC_R_CAUST, 0, _T("caustics"), 1.0f, 1.0f },
-    { IDC_R_MAXB_SPIN, IDC_R_MAXB_EDIT, _T("giMaxBounces"), 1.0f, 1.0f },
-    { IDC_R_AERIAL_SPIN, IDC_R_AERIAL_EDIT, _T("aerialDistance"), 1.0f, 10.0f },
-    { IDC_R_HAZE_SPIN, IDC_R_HAZE_EDIT, _T("mediumDensity"), 1000.0f, 0.01f },
-    { IDC_R_HAZEALB_SPIN, IDC_R_HAZEALB_EDIT, _T("mediumAlbedo"), 1.0f, 0.01f },
-    { IDC_R_HAZEG_SPIN, IDC_R_HAZEG_EDIT, _T("mediumAnisotropy"), 1.0f, 0.01f },
-    { IDC_R_HAZED_SPIN, IDC_R_HAZED_EDIT, _T("mediumDistance"), 1.0f, 10.0f },
-    { IDC_R_CCOVER_SPIN, IDC_R_CCOVER_EDIT, _T("cloudCover"), 100.0f, 1.0f },
-    { IDC_R_CDENS_SPIN, IDC_R_CDENS_EDIT, _T("cloudDensity"), 1.0f, 0.05f },
-    { IDC_R_CBASE_SPIN, IDC_R_CBASE_EDIT, _T("cloudBase"), 1.0f, 10.0f },
-    { IDC_R_CTOP_SPIN, IDC_R_CTOP_EDIT, _T("cloudTop"), 1.0f, 10.0f },
-    { IDC_R_CSIZE_SPIN, IDC_R_CSIZE_EDIT, _T("cloudSize"), 1.0f, 10.0f },
-    { IDC_R_CSEED_SPIN, IDC_R_CSEED_EDIT, _T("cloudSeed"), 1.0f, 1.0f },
-};
-static const int kNumRealism = sizeof(kRealism) / sizeof(kRealism[0]);
-
-void GPURenderParamDlg::LoadRealism(BOOL prog)
-{
-    if (!hRealism) return;
-    for (int k = 0; k < kNumRealism; k++)
-    {
-        const GrRealismItem& it = kRealism[k];
-        const GrOption* o = FindOption(it.option);
-        if (!o) continue;
-        if (it.edit == 0)
-        {
-            CheckDlgButton(hRealism, it.id, rend->*(o->i) ? BST_CHECKED : BST_UNCHECKED);
-            if (prog) EnableWindow(GetDlgItem(hRealism, it.id), FALSE);
-            continue;
-        }
-        ISpinnerControl* spin = GetISpinner(GetDlgItem(hRealism, it.id));
-        if (!spin) continue;
-        spin->LinkToEdit(GetDlgItem(hRealism, it.edit), o->i ? EDITTYPE_INT : EDITTYPE_FLOAT);
-        if (o->i)
-        {
-            spin->SetLimits((int)o->lo, (int)o->hi, FALSE);
-            spin->SetValue(rend->*(o->i), FALSE);
-        }
-        else
-        {
-            spin->SetLimits(o->lo * it.mul, o->hi * it.mul, FALSE);
-            spin->SetScale(it.scale);
-            spin->SetValue(rend->*(o->f) * it.mul, FALSE);
-        }
-        if (prog) spin->Disable();
-        ReleaseISpinner(spin);
-    }
-}
-
-void GPURenderParamDlg::RealismChanged(int id, ISpinnerControl* spin)
-{
-    for (int k = 0; k < kNumRealism; k++)
-    {
-        const GrRealismItem& it = kRealism[k];
-        if (it.id != id || (it.edit == 0) != (spin == NULL)) continue;
-        const GrOption* o = FindOption(it.option);
-        if (!o) return;
-        if (!spin)     rend->*(o->i) = IsDlgButtonChecked(hRealism, id) == BST_CHECKED;
-        else if (o->i) rend->*(o->i) = spin->GetIVal();
-        else           rend->*(o->f) = spin->GetFVal() / it.mul;
-        return;
-    }
-}
-
-#define GPURENDER_FP_ID Interface_ID(0x6b2e41d7, 0x19a35c08)
-
-class GPURenderFP : public FPStaticInterface
-{
-public:
-    DECLARE_DESCRIPTOR(GPURenderFP)
-    enum { fn_set, fn_get, fn_names, fn_fogmap, fn_listdev, fn_setdev, fn_getdev, fn_savescene, fn_report };
-    BEGIN_FUNCTION_MAP
-        FN_2(fn_set, TYPE_BOOL, SetOption, TYPE_STRING, TYPE_FLOAT)
-        FN_1(fn_get, TYPE_FLOAT, GetOption, TYPE_STRING)
-        FN_0(fn_names, TYPE_TSTR_BV, OptionNames)
-        FN_3(fn_fogmap, TYPE_BOOL, SetFogMap, TYPE_INT, TYPE_INT, TYPE_TEXMAP)
-        FN_0(fn_listdev, TYPE_TSTR_BV, ListDevices)
-        FN_1(fn_setdev, TYPE_BOOL, SetDevices, TYPE_STRING)
-        FN_0(fn_getdev, TYPE_TSTR_BV, GetDevices)
-        FN_1(fn_savescene, TYPE_BOOL, SaveScene, TYPE_STRING)
-        FN_0(fn_report, TYPE_TSTR_BV, DeviceReport)
-    END_FUNCTION_MAP
-
-    // Fog (Environment > Atmosphere, 1-based index): which 1 = colour map,
-    // 2 = opacity map; undefined clears it. Turns the map's Use option on/off.
-    BOOL SetFogMap(int index, int which, Texmap* map)
-    {
-        Interface* ip = GetCOREInterface();
-        if (index < 1 || index > ip->NumAtmospheric()) return FALSE;
-        Atmospheric* a = ip->GetAtmospheric(index - 1);
-        if (!a || a->ClassID() != Class_ID(FOG_CLASS_ID, 0)) return FALSE;
-        StdFog* f = static_cast<StdFog*>(a);
-        if (which == 1) { f->SetColorMap(map); f->SetUseMap(map != NULL); }
-        else if (which == 2) { f->SetOpacMap(map); f->SetUseOpac(map != NULL); }
-        else return FALSE;
-        return TRUE;
-    }
-
-    // GPUs (per machine, all renderer instances): listDevices() = a line per
-    // installed GPU; setDevices "all" | "0,2"; getDevices() = "all" or "0,2".
-    TSTR ListDevices() { return gGpu.List(GrDevMask()); }
-    BOOL SetDevices(TCHAR* text)
-    {
-        unsigned m = 0u;
-        bool c = false;
-        if (!GrParseDevices(text, m, c)) return FALSE;
-        int n = gGpu.DeviceCount();
-        if (m != 0u && (n <= 0 || (m & (n >= 32 ? 0xffffffffu : ((1u << n) - 1u))) != m)) return FALSE;   // only installed GPUs
-        GrSetDevMask(m, c);
-        return TRUE;
-    }
-    TSTR GetDevices() { return GrDevText(GrDevMask(), gDevCpu); }
-
-    BOOL SaveScene(TCHAR* path) { gSaveScenePath = path ? path : _T(""); return TRUE; }
-
-    // A report for bug reports: Windows, driver, GPUs and back ends, and a
-    // benchmark render of gpurender_bench.grs (next to the plugin) on each
-    // GPU. Also written to %TEMP%\gpurender_report.txt.
-    TSTR DeviceReport()
-    {
-        TSTR r, one;
-        OSVERSIONINFOEX os;
-        memset(&os, 0, sizeof(os));
-        os.dwOSVersionInfoSize = sizeof(os);
-        GetVersionEx((OSVERSIONINFO*)&os);
-        GrRealVersion(os);
-        SYSTEM_INFO si;
-        GetSystemInfo(&si);
-        int cuda = grsDriverCuda();
-        r = _T("GPU Render device report\n");
-        one.printf(_T("Windows %d.%d build %d %s, %d CPU cores\n"), (int)os.dwMajorVersion, (int)os.dwMinorVersion,
-                   (int)os.dwBuildNumber, os.szCSDVersion, (int)si.dwNumberOfProcessors);
-        r += one;
-        if (cuda) one.printf(_T("NVIDIA driver: supports CUDA %d.%d\n"), cuda / 1000, (cuda % 1000) / 10);
-        else one = _T("NVIDIA driver: none found\n");
-        r += one;
-        one.printf(_T("Interface version %d; GPUs used: %s\n\n"), GRC_API_VERSION, GrDevText(GrDevMask(), gDevCpu).data());
-        r += one;
-        r += gGpu.List(GrDevMask());
-        TSTR bench = GrPluginDir() + _T("gpurender_bench.grs");
-        GrsFile f;
-        const char* e = grsLoad(GrNarrow(bench.data()).c_str(), f);
-        if (e) one.printf(_T("\nBenchmark: %s: %hs\n"), bench.data(), e);
-        else one.printf(_T("\nBenchmark (gpurender_bench.grs, %d x %d, AA %d), each GPU alone:\n"),
-                        f.set.width, f.set.height, f.set.aa);
-        r += one;
-        for (int d = 0; !e && d < gGpu.DeviceCount(); d++)
-            r += gGpu.Bench(d, f);
-        TCHAR tmp[MAX_PATH];
-        GetTempPath(MAX_PATH, tmp);
-        TSTR out = TSTR(tmp) + _T("gpurender_report.txt");
-        FILE* fp = _tfopen(out.data(), _T("w"));
-        if (fp) { _fputts(r.data(), fp); fclose(fp); }
-        return r;
-    }
-
-    // False if GPU Render isn't the current renderer or the name is unknown.
-    BOOL SetOption(TCHAR* name, float value)
-    {
-        GPURenderer* r = CurrentGpuRenderer();
-        const GrOption* o = FindOption(name);
-        if (!r || !o) return FALSE;
-        value = value < o->lo ? o->lo : (value > o->hi ? o->hi : value);
-        if (o->i) r->*(o->i) = (int)floorf(value + 0.5f);
-        else      r->*(o->f) = value;
-        if (r->activeDlg) r->activeDlg->LoadControls(FALSE);
-        return TRUE;
-    }
-    float GetOption(TCHAR* name)
-    {
-        GPURenderer* r = CurrentGpuRenderer();
-        const GrOption* o = FindOption(name);
-        if (!r || !o) return 0.0f;
-        return o->i ? (float)(r->*(o->i)) : r->*(o->f);
-    }
-    TSTR OptionNames()
-    {
-        TSTR s;
-        for (int k = 0; k < sizeof(kGrOptions) / sizeof(kGrOptions[0]); k++)
-        {
-            if (k) s += _T(" ");
-            s += kGrOptions[k].name;
-        }
-        return s;
-    }
-};
-
-static GPURenderFP gGPURenderFP(
-    GPURENDER_FP_ID, _T("GPURender"), 0, NULL, FP_CORE,
-    GPURenderFP::fn_set, _T("setOption"), 0, TYPE_BOOL, 0, 2,
-        _T("name"), 0, TYPE_STRING,
-        _T("value"), 0, TYPE_FLOAT,
-    GPURenderFP::fn_get, _T("getOption"), 0, TYPE_FLOAT, 0, 1,
-        _T("name"), 0, TYPE_STRING,
-    GPURenderFP::fn_names, _T("optionNames"), 0, TYPE_TSTR_BV, 0, 0,
-    GPURenderFP::fn_fogmap, _T("setFogMap"), 0, TYPE_BOOL, 0, 3,
-        _T("index"), 0, TYPE_INT,
-        _T("which"), 0, TYPE_INT,
-        _T("map"), 0, TYPE_TEXMAP,
-    GPURenderFP::fn_listdev, _T("listDevices"), 0, TYPE_TSTR_BV, 0, 0,
-    GPURenderFP::fn_setdev, _T("setDevices"), 0, TYPE_BOOL, 0, 1,
-        _T("devices"), 0, TYPE_STRING,
-    GPURenderFP::fn_getdev, _T("getDevices"), 0, TYPE_TSTR_BV, 0, 0,
-    GPURenderFP::fn_savescene, _T("saveScene"), 0, TYPE_BOOL, 0, 1,
-        _T("file"), 0, TYPE_STRING,
-    GPURenderFP::fn_report, _T("deviceReport"), 0, TYPE_TSTR_BV, 0, 0,
-    end);
 
 //---------------------------------------------------------------------
 // Class descriptor and DLL entry points

@@ -21,6 +21,7 @@
 #include <stdio.h>
 #include <string>
 #include "grscene.h"
+#include "remote.h"
 
 struct Backend
 {
@@ -112,6 +113,7 @@ static bool Render(const Backend& b, unsigned mask, const char* what, const GrsF
     if (seconds) *seconds = (double)(q1.QuadPart - q0.QuadPart) / fq.QuadPart;
     double mean = 0.0;
     unsigned sum = grsChecksum(&rgba[0], f.set.width, f.set.height, mean);
+    if (st.level > 0) printf("(program %d) ", st.level);
     if (st.optix > 0) printf("(OptiX) ");
     if (st.optixFailed > 0) printf("(OptiX failed: %s) ", err);
     printf("%s: %.2f s, mean %.4f, checksum %08x\n", what, (double)(q1.QuadPart - q0.QuadPart) / fq.QuadPart, mean, sum);
@@ -194,6 +196,7 @@ static int Run(int argc, char** argv)
     const char* scene = NULL;
     const char* dll = NULL;
     const char* out = NULL;
+    const char* serve = NULL;     // (internal testing: remote.h)
     int gpu = -1;
     bool report = false, sweep = false;
     int wavefront = -1, aa = 0;
@@ -203,6 +206,8 @@ static int Run(int argc, char** argv)
         else if (!strcmp(argv[a], "--sweep")) sweep = true;
         else if (!strcmp(argv[a], "--wavefront")) wavefront = 1;
         else if (!strcmp(argv[a], "--megakernel")) wavefront = 0;
+        else if (!strcmp(argv[a], "--serve") && a + 1 < argc) serve = argv[++a];
+        else if (!strcmp(argv[a], "--level") && a + 1 < argc) SetEnvironmentVariableA("GR_LEVEL", argv[++a]);
         else if (!strcmp(argv[a], "--aa") && a + 1 < argc) aa = atoi(argv[++a]);
         else if (!strcmp(argv[a], "--dll") && a + 1 < argc) dll = argv[++a];
         else if (!strcmp(argv[a], "--gpu") && a + 1 < argc) gpu = atoi(argv[++a]);
@@ -212,17 +217,18 @@ static int Run(int argc, char** argv)
     }
     std::string bench = ExeDir() + "gpurender_bench.grs";
     if (report) return Report(scene ? scene : bench.c_str());
-    if (!scene)
+    if (!scene && !serve)
     {
         printf("grtest scene.grs [--dll gpurender_cuda12.dll] [--gpu N] [--out image.ppm]\n"
                "       [--wavefront | --megakernel] [--aa N]   (override the scene file's settings)\n"
+               "       [--level 0|1|2]   (the largest program allowed: 0 full, 1, 2 simple)\n"
                "grtest scene.grs --sweep [--dll X] [--gpu N]\n"
                "grtest --report [scene.grs]\n");
         return 2;
     }
 
     GrsFile f;
-    const char* e = grsLoad(scene, f);
+    const char* e = serve ? NULL : grsLoad(scene, f);
     if (e) { printf("%s: %s\n", scene, e); return 1; }
     if (wavefront >= 0) f.set.wavefront = wavefront;
     if (aa > 0) f.set.aa = aa;
@@ -233,6 +239,12 @@ static int Run(int argc, char** argv)
     else
         for (int k = kNumDlls - 1; k >= 0 && b.devices <= 0; k--) b = LoadBackend(kDlls[k]);
     if (b.devices <= 0) { printf("%s: %s\n", dll ? dll : "back ends", dll ? b.status.c_str() : "none has a GPU it can use"); return 1; }
+    if (serve)
+    {
+        printf("%s, %d GPU%s\n", b.file, b.devices, b.devices == 1 ? "" : "s");
+        grRemoteServe(serve, b.fnRender);
+        return 0;
+    }
     if (gpu >= b.devices) { printf("%s has no GPU %d\n", b.file, gpu); return 1; }
     char what[256];
     if (gpu >= 0) sprintf(what, "%s GPU %d", b.file, gpu);

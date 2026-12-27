@@ -141,12 +141,18 @@
 	<Files>
 		<Filter Name="Source Files" Filter="cpp;c;def">
 			<File RelativePath=".\gpurender.cpp"></File>
+			<File RelativePath=".\backends.cpp"></File>
+			<File RelativePath=".\panel.cpp"></File>
+			<File RelativePath=".\settings.cpp"></File>
+			<File RelativePath=".\activeshade.cpp"></File>
 			<File RelativePath=".\export.cpp"></File>
+			<File RelativePath=".\exportenv.cpp"></File>
 			<File RelativePath=".\rtbuild.cpp"></File>
 			<File RelativePath=".\cpurender.cpp"></File>
 			<File RelativePath=".\mapeval.cpp"></File>
 			<File RelativePath=".\pbrmtl.cpp"></File>
 			<File RelativePath=".\denoise.cpp"></File>
+			<File RelativePath=".\volumes.cpp"></File>
 			<File RelativePath=".\gpurender.def"></File>
 		</Filter>
 		<Filter Name="Header Files" Filter="h">

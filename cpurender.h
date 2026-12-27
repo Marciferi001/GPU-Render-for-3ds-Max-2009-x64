@@ -28,7 +28,7 @@ struct CpuRenderResult
 typedef int (__cdecl *CpuNextBandFn)(void* user, int* y0, int* y1);
 
 // Renders the scene into rgba (width*height*4 floats, row 0 = top), and
-// the render elements into aov (width*height*RT_AOV_COUNT*3) if not NULL.
+// the render elements into aov (width*height*scene.numAov*3) if not NULL.
 // With nextBand, only the bands it hands out (other back ends render the
 // rest at the same time); rowsDone then counts this renderer's rows.
 CpuRenderResult CpuRender(const RtScene& scene, int width, int height, int aaGrid,

@@ -17,16 +17,43 @@
 #ifndef RTCORE_H
 #define RTCORE_H
 
-#include <math.h>
+// Feature level. The GPU back ends compile this file three times (each in
+// its own namespace, see gpukernel.cu) and run the smallest program that can
+// draw the scene, because unused features still cost registers and stack:
+//   0  everything
+//   1  without the realism features of 2.1 and later: haze, fade distance, clouds,
+//      voxel volumes, subsurface, clear coat, sheen, dispersion, nesting,
+//      low-noise sampling, longer light paths, bounce-only clamp, light tree
+//   2  also without procedural maps, atmospheres, motion blur, caustics,
+//      anisotropy and render elements
+// rtSceneLevel says which one a scene needs. The structs that cross to the
+// back ends are the same on every level.
+#ifndef RT_LEVEL
+#define RT_LEVEL 0
+#endif
+#define RT_L1(c) (RT_LEVEL < 1 && (c))      // features only level 0 has
+#define RT_L2(c) (RT_LEVEL < 2 && (c))      // features levels 0 and 1 have
 
-#ifdef __CUDACC__
+#ifndef RT_NO_INCLUDES
+#include <math.h>
+#endif
+
+#ifdef RT_OPTIX
+// OptiX programs (cuda/optix_path.cu): rays go to the RT cores (rtOptixHit /
+// rtOptixBlocked), which only inlined functions may call.
+#define RT_FUNC __device__ __forceinline__
+#define RT_FUNC_CALL __device__ __noinline__
+#define RT_FUNC_TRACE __device__ __forceinline__
+#elif defined(__CUDACC__)
 #define RT_FUNC __host__ __device__ __forceinline__
 #define RT_FUNC_CALL __host__ __device__ __noinline__   // real call: keeps big, rarely-hot code out of line
+#define RT_FUNC_TRACE RT_FUNC_CALL                       // ... of functions that trace rays
 #else
 // Plain inline on the CPU: forcing everything inline makes the VS2005
 // optimiser hang on the large shading function.
 #define RT_FUNC inline
 #define RT_FUNC_CALL inline
+#define RT_FUNC_TRACE inline
 #endif
 
 #define RT_INF 1e30f
@@ -125,7 +152,7 @@ struct RtMapSlot
     int   tex;        // index into textures, -1 = none
     int   proc;       // first op of a procedural map program, -1 = none
     int   procLen;    // number of ops
-    float procUnit;   // world length of one map unit (bump), 0 = from the UVs
+    float procUnit;   // world length of one map unit (bump), 0 = one UV unit, < 0: that many UV units
     float amount;     // 0..1
     float uvm[6];     // u' = u*uvm[0] + v*uvm[2] + uvm[4]; v' = u*uvm[1] + v*uvm[3] + uvm[5]
 };
@@ -135,11 +162,12 @@ enum { RT_OP_CONST = 0, RT_OP_BITMAP = 1, RT_OP_CHECKER = 2, RT_OP_NOISE = 3, RT
        RT_OP_MIX = 5, RT_OP_FALLOFF = 6, RT_OP_MARBLE = 7, RT_OP_WOOD = 8, RT_OP_DENT = 9,
        RT_OP_SMOKE = 10, RT_OP_CELLULAR = 11, RT_OP_OUTPUT = 12, RT_OP_TINT = 13, RT_OP_CCORRECT = 14,
        RT_OP_COMPLAYER = 15, RT_OP_PREMUL = 16, RT_OP_SPECKLE = 17, RT_OP_STUCCO = 18, RT_OP_WAVES = 19,
-       RT_OP_DATA = 20, RT_OP_AO = 21, RT_OP_TILES = 22 };
+       RT_OP_DATA = 20, RT_OP_AO = 21, RT_OP_TILES = 22, RT_OP_CURVE = 23 };
 // RT_OP_DATA ops hold numbers for the op before them (Waves: 3 waves of
 // centre xyz, period, rate per op, in m[] then p[]); they are skipped.
 enum { RT_PC_UV = 0, RT_PC_OBJECT = 1, RT_PC_WORLD = 2 };
 #define RT_PROC_REGS 12
+#define RT_CURVE_N 53     // RT_OP_CURVE: values per channel (3 x 54 numbers = 9 data ops)
 
 struct RtProcOp
 {
@@ -250,7 +278,75 @@ struct RtMaterial
     // Glass/liquid nesting (0 = off): where two such objects overlap, the
     // higher number is what is really there (water slightly inside its glass).
     int    priority;
+
+    // --- 3.0 ---
+    int    flags;               // RT_MF_*
+    // Materials made of two others (Blend, Double Sided, Top/Bottom, Composite,
+    // Shellac): mixB covers mixA by the amount rtMixAmount gives. The other
+    // fields are a copy of mixA's.
+    int    mixKind, mixA, mixB; // RT_MIX_*
+    float  mixAmt, mixLo, mixHi;
+    RtMapSlot mixMap;
+    float  wireSize;            // RT_MF_WIRE: line width, scene units or pixels
+    float  opacFall;            // Standard, Falloff: opacity x (1 - opacFall |N.V|)
+    float  matteBright;         // RT_MF_MATTE: Shadow Brightness
+    // Reflectivity set by hand (Arch & Design, Architectural): reflCol x
+    // refl0 seen straight on, x refl90 at the edge. refl90 0 = from the model.
+    float  refl0, refl90;
+    RtVec3 reflCol;
+    // RT_MF_TRANSCOL: what glass lets through, and the roughness of that.
+    RtVec3 transCol;
+    float  transRough;
+    float  reflDim;             // takes this share off the mirrored surroundings, not off highlights (Architectural)
+    int    extra;               // RtScene::matExtra entry + 1; 0 = none
 };
+
+// What only some materials have (level 0): kept apart from RtMaterial, so the
+// others don't carry it.
+struct RtMatExtra
+{
+    int    flags;               // RT_X_*
+    float  roundR;              // round corners: radius, world units
+    float  aoDist;              // ambient occlusion: how far it looks, the darkest it gets, light it adds
+    RtVec3 aoDark, aoAmbient;
+    float  reflDist;            // reflections fade out over this distance, to a colour or the background
+    RtVec3 reflDistCol;
+    float  diffRough;           // Oren-Nayar roughness (radians)
+    RtMapSlot reflColMap, reflGlossMap, refrColMap, refrGlossMap, addMap;
+    // Ink 'n Paint: bands of light and shade, lines (width in pixels).
+    int    paintLevels;
+    RtVec3 shadeCol, inkSpecCol, inkCol;
+    float  shadeAmt, inkSpecExp, inkWidth;
+    // Car paint: colours at the edge and facing the light, two highlights.
+    RtVec3 edgeCol, litCol, spec1Col, spec2Col;
+    float  edgeBias, litBias, diffBias, spec1Exp, spec2Exp;
+    // Metal flakes: how many cells hold one (0..1), their size, how far they
+    // tilt, colour, roughness^2.
+    float  flakes, flakeSize, flakeTilt, flakeAlpha;
+    RtVec3 flakeCol;
+    // Thin film (soap bubble, oil): thickness in nanometres, how much it varies.
+    float  filmNm, filmVary, filmIor;
+    // Hair: 1 soft (Kajiya-Kay), 2 realistic (Marschner).
+    int    hair;
+};
+enum { RT_X_ROUND = 1, RT_X_ROUNDANY = 2, RT_X_AO = 4, RT_X_REFLDIST = 8, RT_X_REFLDISTCOL = 16, RT_X_INK = 32,
+       RT_X_INKLINES = 64, RT_X_SHADECOL = 128, RT_X_INKSPEC = 256, RT_X_CAR = 512, RT_X_FLAKEENV = 1024,
+       RT_X_TINT = 2048 };      // the colour map is multiplied by litCol
+
+// RtMaterial::flags
+enum { RT_MF_ONESIDED = 1,      // not 2-Sided: seen from the front only
+       RT_MF_WIRE = 2, RT_MF_WIREUNITS = 4,
+       RT_MF_VARY = 8,          // its opacity needs rtOpacityAll (wire, falloff, mixes)
+       RT_MF_FALLOUT = 16,      // Falloff: Out
+       RT_MF_MATTE = 32, RT_MF_MATTESHADOW = 64, RT_MF_MATTEALPHA = 128, RT_MF_OPAQUEALPHA = 256,
+       RT_MF_MIXCURVE = 512, RT_MF_MIXLOCAL = 1024,
+       RT_MF_REFLMETAL = 2048,  // reflCol is multiplied by the base colour
+       RT_MF_TRANSCOL = 4096,
+       RT_MF_STDMAPS = 8192,    // Standard: metalMap = Specular Color, roughMap = Glossiness map
+       RT_MF_SIMAP = 16384,     // Standard: emissionMap sets the Self-Illumination amount
+       RT_MF_BUMP2D = 32768,    // the bump map is a 2D procedural map
+       RT_MF_SKIPINSIDE = 65536 };   // Arch & Design: no reflections on the inside of glass (but total ones)
+enum { RT_MIX_NONE = 0, RT_MIX_BLEND = 1, RT_MIX_DOUBLE = 2, RT_MIX_TOPBOTTOM = 3, RT_MIX_ADD = 4 };
 
 enum { RT_MODEL_STANDARD = 0, RT_MODEL_PBR = 1 };
 
@@ -289,7 +385,22 @@ struct RtLight
     // (atmospheric opacity 0..1; 0 = off).
     float  atmos;
     int    volShadow;    // Shadow Map shadows: also shadow Volume Light
+
+    // --- 3.0 ---
+    int    flags;        // RT_LF_*
+    int    excl;         // Exclude / Include list: bit in RtScene::lightMask, -1 = lights everything
+    float  shDens;       // Shadow Density (1 = normal)
+    RtVec3 shColor;      // Shadow Colour
+    int    projTex;      // Projector Map: texture, -1 = none; projX, projY: across the beam, 1 at its edge
+    RtVec3 projX, projY;
+    float  minDist;      // > 0: no brighter than at this distance (light made from fire)
+    int    firePt, fireNum; // fire of a volume: its light comes from these RtScene::firePts, glowing
+                         // spots picked in proportion to their brightness (radius: nearest distance)
+    int    group;        // light mixer: its image (0 .. RT_MAX_GROUPS - 1), -1 = none
+    int    moving;       // motion blur: pos, dir, ax, ay are at shutter open, the ones below at close
+    RtVec3 posB, dirB, axB, ayB;
 };
+enum { RT_LF_NODIFFUSE = 1, RT_LF_NOSPECULAR = 2, RT_LF_ONESIDED = 4 };   // ONESIDED: 2-Sided Shadows off
 
 // BVH node, 64 bytes. Holds the bounds of both children, so a ray tests
 // both with one fetch. For each child: count > 0 means a leaf with
@@ -340,6 +451,12 @@ struct RtCamera
     // shutter open); moving = 0: the camera stands still.
     int    moving;
     RtVec3 row0b, row1b, row2b, transb;
+    // Clipping Planes: distances along the view (clipFar 0 = off).
+    float  clipNear, clipFar;
+    // 360 degree picture: 1 = one, 2 = one per eye (left eye in the top half),
+    // eyeDist apart. fullW x fullH: the full frame in pixels.
+    int    pano;
+    float  eyeDist, fullW, fullH;
 };
 
 // RT_ENV_SKYLIGHT: the lat-long image only lights the scene (a sky model);
@@ -350,7 +467,7 @@ enum { RT_ENV_NONE = 0, RT_ENV_LATLONG = 1, RT_ENV_SCREEN = 2, RT_ENV_SKYLIGHT =
 // Scanline: tests/probes/fog_fit.ms, fog_fit2.ms).
 enum { RT_FOG_STANDARD = 1, RT_FOG_LAYERED = 2, RT_FOG_VOLUME = 3, RT_FOG_VLIGHT = 4, RT_FOG_FIRE = 5 };
 #define RT_MAX_VLIGHTS 8
-#define RT_MAX_FOGS 4
+#define RT_MAX_FOGS 32
 #define RT_MAX_FOG_GIZMOS 2
 // Volume Fog apparatus (SphereGizmo, BoxGizmo, CylGizmo): world -> gizmo
 // space, then shape 0 sphere (radius a), 1 box (half width a, half length
@@ -410,6 +527,33 @@ struct RtPhoton
 {
     RtVec3 P;
     RtVec3 power;
+};
+
+// A voxel volume (smoke, fire): a box of nx x ny x nz voxels, two bytes each
+// (density, heat) in RtScene::volData from dataOffset on. blockOffset: for
+// every 8 x 8 x 8 block its largest density and heat (neighbouring voxels
+// included), so rays skip empty blocks and take long steps through thin ones.
+struct RtVolume
+{
+    float  w2g[12];       // world -> voxel coordinates (0..nx, 0..ny, 0..nz)
+    int    nx, ny, nz;
+    int    bx, by, bz;    // blocks along each axis
+    int    dataOffset, blockOffset;
+    float  sigma;         // extinction per world unit at density 255
+    float  g;             // phase: 0 = even, > 0 = forward
+    RtVec3 albedo;        // smoke colour
+    float  fire;          // brightness of fire at heat 255 (0 = none)
+    float  fireLow, fireHigh;   // Kelvin at heat 0 and 255
+    float  fireRate;      // samples per world unit taken in fire
+};
+
+// Light tree: a node over lights (or, left < 0, one light: ~left). Its
+// brightness: 'even' without distance falloff, 'decay' x 1 / distance^2.
+struct RtLightNode
+{
+    RtVec3 bmin; float even;
+    RtVec3 bmax; float decay;
+    int    left, right;
 };
 
 struct RtScene
@@ -494,7 +638,7 @@ struct RtScene
     float               photonRadius;
     RtCamera            cam;
     int                 numFogs;     // Max Fog effects, in the Environment's order
-    RtFog               fogs[RT_MAX_FOGS];
+    const RtFog*        fogs;
     // The sun disc of an mr Physical Sky, seen by camera rays and mirrors: radiance
     // sunDisc within the cone cos > sunDiscCos around sunDiscDir (zero
     // radiance = none). Reflections and GI get the sun from its light.
@@ -524,7 +668,40 @@ struct RtScene
     float               cloudCover, cloudBase, cloudTop, cloudSize, cloudDensity, cloudMetres;
     RtVec3              cloudOffset;    // moves the pattern (seed, wind)
     RtVec3              cloudSunDir, cloudSunCol;
+    // Voxel volumes.
+    const RtVolume*     volumes;
+    const unsigned char* volData;
+    int                 numVolumes;
+    int                 numVolData;     // bytes
+    // Many lights: a tree over the lights that have a position (root 0);
+    // lightDistant lists the others (sun, sky dome lights). None: every light.
+    const RtLightNode*  lightTree;
+    const int*          lightDistant;
+    int                 numLightTree, numLightDistant;
+    // Exclude / Include lists: two words per object (tag) - bit i of the
+    // first: list i keeps its light off the object, of the second: the object
+    // casts no shadow from it.
+    const unsigned int* lightMask;
+    int                 numLightMask;     // words
+    // Render element sums per pixel: RT_AOV_COUNT, then (when wanted) RT_AOV_EXTRA
+    // and one image per light group.
+    int                 numAov;
+    int                 extra;            // RT_EXTRA_*
+    float               velScale;         // velocity: frames per shutter time
+    // Outlines: width in pixels (0 = off), colour, and the crease from which
+    // edges inside an object get a line too (cosine; -1 = never).
+    float               inkWidth;
+    RtVec3              inkColor;
+    float               inkCos;
+    int                 fireLit;          // 1: the fire of volumes is also in the light list
+    const RtMatExtra*   matExtra;         // (RtMaterial::extra - 1)
+    int                 numMatExtra;
+    const RtVec3*       firePts;          // glowing spots of fire (RtLight::firePt)
+    int                 numFirePts;
 };
+enum { RT_EXTRA_SHADOW = 1, RT_EXTRA_VELOCITY = 2, RT_EXTRA_INK = 4 };   // INK: some material draws ink lines
+#define RT_TAG(t) ((t) & 0x0fffffff)     // RtTriShade::tag: bits 28 .. 30 mark hidden edges (Wire)
+#define RT_MAX_GROUPS 8
 
 //---------------------------------------------------------------------
 // Camera rays
@@ -534,6 +711,24 @@ RT_FUNC void rtCameraRay(const RtCamera& c, float sx, float sy, RtVec3& org, RtV
                          float lu = 0.5f, float lv = 0.5f, float time = 0.5f)
 {
     RtVec3 o, d;
+#if RT_LEVEL < 1
+    if (c.pano)
+    {
+        // The whole surroundings, longitude across and latitude down; the view's
+        // direction is in the middle, up is the camera's up. Two eyes: each
+        // ray starts on a circle around the camera, so depth is right all around.
+        float px = (c.winX0 + sx * c.winInv) / c.fullW, py = (c.winY0 + sy * c.winInv) / c.fullH, eye = 0.0f;
+        if (c.pano == 2)
+        {
+            eye = py < 0.5f ? -0.5f * c.eyeDist : 0.5f * c.eyeDist;
+            py = py < 0.5f ? 2.0f * py : 2.0f * py - 1.0f;
+        }
+        float lon = (px - 0.5f) * 6.28318530718f, lat = (0.5f - py) * 3.14159265358979f;
+        d = rtV(cosf(lat) * sinf(lon), sinf(lat), -cosf(lat) * cosf(lon));
+        o = rtV(cosf(lon), 0.0f, sinf(lon)) * (eye * cosf(lat));    // (no depth straight up and down)
+    }
+    else
+#endif
     if (c.ortho)
     {
         o = rtV((sx - c.cx) / c.xscale, (sy - c.cy) / c.yscale, 0.0f);
@@ -589,6 +784,7 @@ RT_FUNC void rtCameraRay(const RtCamera& c, float sx, float sy, RtVec3& org, RtV
     }
     org = tr + r0 * o.x + r1 * o.y + r2 * o.z;
     dir = rtNormalize(r0 * d.x + r1 * d.y + r2 * d.z);
+    if (c.clipNear > 0.0f) org = org + dir * (c.clipNear / rtMaxf(-rtDot(dir, r2), 1e-3f));
 }
 
 //---------------------------------------------------------------------
@@ -793,12 +989,19 @@ RT_FUNC void rtInstanceXform(const RtScene& s, int k, float time, const float*& 
                              float* o2wBuf, float* w2oBuf)
 {
     const RtInstance& I = s.instances[k];
-    if (I.motion >= 0 && s.motions)
+    if (RT_L2(I.motion >= 0 && s.motions))
     {
         rtMotionXform(s.motions[I.motion], time, o2wBuf, w2oBuf);
         o2w = o2wBuf; w2o = w2oBuf;
     }
     else { o2w = I.o2w; w2o = I.w2o; }
+}
+
+// Seen from behind, on a material that isn't 2-Sided: not there, as in Max.
+// (tr, d in the same space; a mirrored object's outside stays its outside.)
+RT_FUNC bool rtCulled(const RtScene& s, const RtTri& tr, RtVec3 d)
+{
+    return rtDot(rtCross(tr.e1, tr.e2), d) > 0.0f && (s.materials[tr.material].flags & RT_MF_ONESIDED) != 0;
 }
 
 // One BVH (the world's, or an instance's mesh in object space) from node
@@ -813,7 +1016,7 @@ RT_FUNC_CALL bool rtTraverse(const RtScene& s, int root, RtVec3 o, RtVec3 d, boo
     int cur = root;
     bool found = false;
     // Shape-changing mesh: its triangles at shutter close.
-    const RtTri* close = (inst >= 0 && s.instances[inst].deformed && s.deformTris)
+    const RtTri* close = RT_L2(inst >= 0 && s.instances[inst].deformed && s.deformTris)
                          ? s.deformTris + s.instances[inst].deformOff : 0;
 
     for (;;)
@@ -834,6 +1037,7 @@ RT_FUNC_CALL bool rtTraverse(const RtScene& s, int root, RtVec3 o, RtVec3 d, boo
                 if (close ? rtIntersectTri(rtLerpTri(s.tris[i], close[i], hit.time), o, d, hit.t, t, u, v)
                           : rtIntersectTri(s.tris[i], o, d, hit.t, t, u, v))
                 {
+                    if (rtCulled(s, s.tris[i], d)) continue;
                     hit.t = t; hit.u = u; hit.v = v; hit.tri = i; hit.inst = inst; found = true;
                     if (anyHit) return true;
                 }
@@ -848,6 +1052,7 @@ RT_FUNC_CALL bool rtTraverse(const RtScene& s, int root, RtVec3 o, RtVec3 d, boo
                 if (close ? rtIntersectTri(rtLerpTri(s.tris[i], close[i], hit.time), o, d, hit.t, t, u, v)
                           : rtIntersectTri(s.tris[i], o, d, hit.t, t, u, v))
                 {
+                    if (rtCulled(s, s.tris[i], d)) continue;
                     hit.t = t; hit.u = u; hit.v = v; hit.tri = i; hit.inst = inst; found = true;
                     if (anyHit) return true;
                 }
@@ -888,12 +1093,15 @@ RT_FUNC_CALL bool rtTraverse(const RtScene& s, int root, RtVec3 o, RtVec3 d, boo
 // Real calls (not inlined) for the big traversal, shadow and lighting
 // functions: inlined into the path tracer they made one huge function
 // whose registers spilled to slow local memory on Fermi.
-RT_FUNC_CALL bool rtTrace(const RtScene& s, RtVec3 o, RtVec3 d, float tmax, bool anyHit, RtHit& hit,
+RT_FUNC_TRACE bool rtTrace(const RtScene& s, RtVec3 o, RtVec3 d, float tmax, bool anyHit, RtHit& hit,
                      float time = 0.5f)
 {
     hit.t = tmax;
     hit.inst = -1;
     hit.time = time;
+#ifdef RT_OPTIX
+    return rtOptixHit(o.x, o.y, o.z, d.x, d.y, d.z, tmax, hit.t, hit.u, hit.v, hit.tri, hit.inst);
+#else
     bool found = false;
     if (s.worldRoot >= 0 && rtTraverse(s, s.worldRoot, o, d, anyHit, -1, hit))
     {
@@ -923,7 +1131,7 @@ RT_FUNC_CALL bool rtTrace(const RtScene& s, RtVec3 o, RtVec3 d, float tmax, bool
             {
                 const RtInstance& I = s.instances[k];
                 RtVec3 o2, d2;
-                if (I.motion < 0) { o2 = rtXform(I.w2o, o); d2 = rtXformDir(I.w2o, d); }
+                if (!RT_L2(I.motion >= 0)) { o2 = rtXform(I.w2o, o); d2 = rtXformDir(I.w2o, d); }
                 else rtMotionRay(s.motions[I.motion], time, o, d, o2, d2);
                 if (rtTraverse(s, I.root, o2, d2, anyHit, k, hit))
                 {
@@ -946,6 +1154,7 @@ RT_FUNC_CALL bool rtTrace(const RtScene& s, RtVec3 o, RtVec3 d, float tmax, bool
         cur = stack[--sp];
     }
     return found;
+#endif
 }
 
 //---------------------------------------------------------------------
@@ -1294,7 +1503,7 @@ RT_FUNC RtVec3 rtProcCoord(const RtScene& s, const RtProcOp& o, const RtSurface&
         int ob = sf.object;
         p = (s.objects && ob >= 0 && ob < s.numObjects) ? rtXform(s.objects[ob].w2o, sf.P) : sf.P;
         // A moving instance: its object space at the time of the ray.
-        if (ob >= 0 && sf.inst >= 0 && sf.inst < s.numInstances && s.instances[sf.inst].motion >= 0)
+        if (RT_L2(ob >= 0 && sf.inst >= 0 && sf.inst < s.numInstances && s.instances[sf.inst].motion >= 0))
         {
             const float *xo, *xw;
             float bo[12], bw[12];
@@ -1326,7 +1535,7 @@ RT_FUNC unsigned int rtHash(unsigned int x);
 RT_FUNC float rtRand(unsigned int& state);
 RT_FUNC RtVec3 rtCosineSample(RtVec3 N, float u1, float u2);
 // lightRay: towards one of the scene's lights (with caustics, glass blocks it).
-RT_FUNC_CALL float rtShadow(const RtScene& s, RtVec3 P, RtVec3 dir, float maxDist, float time, bool lightRay = false);
+RT_FUNC_TRACE float rtShadow(const RtScene& s, RtVec3 P, RtVec3 dir, float maxDist, float time, int how = 0);
 RT_FUNC_CALL float rtAtmosShadow(const RtScene& s, const RtLight& L, RtVec3 P, RtVec3 Ldir, float dist);
 
 // Max's colour helpers (Color Correction: HSL; Composite: HSV).
@@ -1616,6 +1825,26 @@ RT_FUNC_CALL bool rtEvalProc(const RtScene& s, int first, int count, const RtSur
             v.a *= o.p[2];
             break;
         }
+        case RT_OP_CURVE:
+        {
+            // Each channel through a table of RT_CURVE_N values over 0..1 (then
+            // the slope beyond 1), sampled from Max: Output's colour map,
+            // Color Correction's Advanced lightness.
+            v = r[o.a];
+            float c[3] = { v.c.x, v.c.y, v.c.z };
+            for (int ch = 0; ch < 3; ch++)
+            {
+                float x = c[ch], q = rtClamp01(x) * (RT_CURVE_N - 1);
+                int j = (int)q; if (j > RT_CURVE_N - 2) j = RT_CURVE_N - 2;
+                float y0 = rtOpStream(s, i, ch * (RT_CURVE_N + 1) + j), y1 = rtOpStream(s, i, ch * (RT_CURVE_N + 1) + j + 1);
+                c[ch] = y0 + (y1 - y0) * (q - j);
+                if (x > 1.0f) c[ch] += (x - 1.0f) * rtOpStream(s, i, ch * (RT_CURVE_N + 1) + RT_CURVE_N);
+            }
+            v.c = rtV(c[0], c[1], c[2]);
+            if (o.flags & 4) v.a = (c[0] + c[1] + c[2]) * (1.0f / 3.0f);
+            v.a *= o.p[2];
+            break;
+        }
         case RT_OP_TINT:
         {
             RtVec3 c = r[o.a].c;
@@ -1735,6 +1964,7 @@ RT_FUNC_CALL bool rtEvalProc(const RtScene& s, int first, int count, const RtSur
             }
             break;
         }
+#ifndef RT_OPTIX                 // (recursion: such scenes don't use OptiX)
         case RT_OP_AO:
         {
             // Ambient occlusion map: a few rays around the normal, open = b
@@ -1753,6 +1983,7 @@ RT_FUNC_CALL bool rtEvalProc(const RtScene& s, int first, int count, const RtSur
             v = rtLerp4(r[o.a], r[o.b], open / (float)n);
             break;
         }
+#endif
         default:
             break;
         }
@@ -1790,7 +2021,9 @@ RT_FUNC float rtSlotLod(const RtScene& s, const RtMapSlot& m, const RtSurface& s
 RT_FUNC bool rtSlotSample(const RtScene& s, const RtMapSlot& m, const RtSurface& sf, RtVec3& c, float& a)
 {
     if (m.amount <= 0.0f) return false;
+#if RT_LEVEL < 2
     if (m.proc >= 0) return rtEvalProc(s, m.proc, m.procLen, sf, c, a);
+#endif
     if (m.tex < 0) return false;
     float tu, tv;
     rtSlotUV(m, sf.u, sf.v, tu, tv);
@@ -1816,6 +2049,9 @@ RT_FUNC RtVec3 rtDiffuseColor(const RtScene& s, const RtMaterial& m, const RtSur
         float k = rtClamp01(m.vertexDiffuseAmt);
         d = d * (1.0f - k) + vc * k;
     }
+#if RT_LEVEL < 1
+    if (m.extra && (s.matExtra[m.extra - 1].flags & RT_X_TINT)) d = d * s.matExtra[m.extra - 1].litCol;
+#endif
     return d;
 }
 
@@ -1840,6 +2076,64 @@ RT_FUNC float rtOpacity(const RtScene& s, const RtMaterial& m, const RtSurface& 
     }
     return rtClamp01(op);
 }
+
+#if RT_LEVEL < 1
+// Wire: 1 on the lines along the triangle's visible edges, 0 between them.
+RT_FUNC float rtWire(const RtScene& s, const RtMaterial& m, const RtSurface& sf)
+{
+    float w = 0.5f * m.wireSize;
+    if (!(m.flags & RT_MF_WIREUNITS))
+        w = (w + 0.2f) * s.cam.pixelSpread * (s.cam.ortho ? 1.0f : rtLength(sf.P - s.cam.trans));
+    float area = rtLength(rtCross(sf.e1, sf.e2));
+    int hide = s.shade[sf.tri].tag >> 28;
+    if (!(hide & 1) && sf.bv * area < w * rtLength(sf.e1)) return 1.0f;
+    if (!(hide & 2) && (1.0f - sf.bu - sf.bv) * area < w * rtLength(sf.e2 - sf.e1)) return 1.0f;
+    if (!(hide & 4) && sf.bu * area < w * rtLength(sf.e2)) return 1.0f;
+    return 0.0f;
+}
+
+// How much of mixB shows here (0..1; formulas of Max's own materials).
+RT_FUNC_CALL float rtMixAmount(const RtScene& s, const RtMaterial& m, const RtSurface& sf, bool front)
+{
+    if (m.mixKind == RT_MIX_DOUBLE) return front ? 0.0f : 1.0f;
+    if (m.mixKind == RT_MIX_TOPBOTTOM)
+    {
+        RtVec3 n = sf.N;
+        if ((m.flags & RT_MF_MIXLOCAL) && sf.object >= 0) n = rtNormalize(rtXformDir(s.objects[sf.object].w2o, n));
+        if (n.z > m.mixLo + m.mixHi) return 0.0f;
+        if (n.z < m.mixLo - m.mixHi || m.mixHi <= 0.0f) return 1.0f;
+        return 1.0f - (n.z - m.mixLo + m.mixHi) / (2.0f * m.mixHi);
+    }
+    float k = m.mixAmt;
+    RtVec3 c; float a;
+    if (rtSlotSample(s, m.mixMap, sf, c, a))
+    {
+        k = rtSlotMono(s, m, m.mixMap, c, a);
+        if (m.flags & RT_MF_MIXCURVE) k = k < m.mixLo ? 0.0f : rtSmoothstep(m.mixLo, m.mixHi, k);
+    }
+    return rtClamp01(k);
+}
+
+// Opacity with everything Max adds to it: Falloff, Wire, mixed materials.
+RT_FUNC float rtOpacityOne(const RtScene& s, const RtMaterial& m, const RtSurface& sf)
+{
+    float op = rtOpacity(s, m, sf);
+    if (m.opacFall > 0.0f)
+    {
+        float d = fabsf(rtDot(sf.N, sf.V));
+        op *= 1.0f - rtClamp01(m.opacFall) * ((m.flags & RT_MF_FALLOUT) ? 1.0f - d : d);
+    }
+    if (m.flags & RT_MF_WIRE) op *= rtWire(s, m, sf);
+    return op;
+}
+RT_FUNC_CALL float rtOpacityAll(const RtScene& s, const RtMaterial& m, const RtSurface& sf, bool front)
+{
+    if (!m.mixKind) return rtOpacityOne(s, m, sf);
+    float k = rtMixAmount(s, m, sf, front);
+    float a = rtOpacityOne(s, s.materials[m.mixA], sf), b = rtOpacityOne(s, s.materials[m.mixB], sf);
+    return m.mixKind == RT_MIX_ADD ? 1.0f - (1.0f - a) * (1.0f - b * k) : a * (1.0f - k) + b * k;
+}
+#endif
 
 RT_FUNC float rtSpecLevel(const RtScene& s, const RtMaterial& m, const RtSurface& sf)
 {
@@ -1884,10 +2178,31 @@ RT_FUNC RtVec3 rtBumpNormal(const RtScene& s, const RtMaterial& m, const RtSurfa
             T = rtNormalize(rtCross(up, N));
             B = rtCross(N, T);
         }
-        float unitU = b.procUnit > 0.0f ? b.procUnit : lu;
-        float unitV = b.procUnit > 0.0f ? b.procUnit : lv;
+        float unitU = b.procUnit > 0.0f ? b.procUnit : b.procUnit < 0.0f ? -b.procUnit * lu : lu;
+        float unitV = b.procUnit > 0.0f ? b.procUnit : b.procUnit < 0.0f ? -b.procUnit * lv : lv;
         RtVec3 c; float a;
         float h0 = 0.0f, h1 = 0.0f, h2 = 0.0f;
+        if (m.flags & RT_MF_BUMP2D)
+        {
+            // 2D maps (Checker, Gradient, Tiles, ...): white is raised, and edges
+            // are a pixel wide (measured against Scanline: probes/bump2d_fit.ms).
+            float fp = sf.footprint * sf.invCos;
+            float du = rtMinf(0.1f, rtMaxf(fp / unitU, 0.002f)), dv = rtMinf(0.1f, rtMaxf(fp / unitV, 0.002f));
+            float g[2];
+            for (int k = 0; k < 2; k++)
+            {
+                RtVec3 st = k == 0 ? T * (0.5f * du * unitU) : B * (0.5f * dv * unitV);
+                float su = k == 0 ? 0.5f * du * unitU / lu : 0.0f, sv = k == 1 ? 0.5f * dv * unitV / lv : 0.0f;
+                RtSurface q = sf;
+                h0 = h1 = 0.0f;
+                q.P = sf.P + st; q.u = sf.u + su; q.v = sf.v + sv;
+                if (rtEvalProc(s, b.proc, b.procLen, q, c, a)) h1 = rtLuminance(c);
+                q.P = sf.P - st; q.u = sf.u - su; q.v = sf.v - sv;
+                if (rtEvalProc(s, b.proc, b.procLen, q, c, a)) h0 = rtLuminance(c);
+                g[k] = (h1 - h0) / (k == 0 ? du : dv);
+            }
+            return rtNormalize(N - (T * g[0] + B * g[1]) * (b.amount * m.bumpAmount));
+        }
         if (rtEvalProc(s, b.proc, b.procLen, sf, c, a)) h0 = rtLuminance(c);
         RtSurface s1 = sf;
         s1.P = sf.P + T * (0.1f * unitU);
@@ -2063,7 +2378,7 @@ struct RtBsdf
     RtVec3 specular;
     float  specLevel, specExp;
     // PBR: GGX lobes.
-    RtVec3 F0;
+    RtVec3 F0, F90;
     float  alpha;       // roughness^2
     float  trans;       // transmission weight
     RtVec3 transTint;
@@ -2084,6 +2399,8 @@ struct RtBsdf
     // the first of this hit's dimension pairs.
     unsigned int ldsSeed;
     int    ldsK, ldsPair;
+    int    tag;         // the object (Exclude / Include lists)
+    bool   ownLight;    // lamps are left to rtExtraLight
 };
 
 // Specular Fresnel including the energy that single-scattering GGX loses
@@ -2091,7 +2408,12 @@ struct RtBsdf
 // don't come out too dark.
 RT_FUNC RtVec3 rtSpecF(const RtBsdf& b, float vdh)
 {
+#if RT_LEVEL < 1
+    float k = 1.0f - rtClamp01(vdh), k5 = k * k * k * k * k;
+    RtVec3 F = b.F0 + (b.F90 - b.F0) * k5;
+#else
     RtVec3 F = rtSchlick(b.F0, vdh);
+#endif
     return F * (rtV(1.0f, 1.0f, 1.0f) + b.F0 * (b.msComp - 1.0f)) * b.baseK;
 }
 
@@ -2125,12 +2447,26 @@ RT_FUNC void rtMakeBsdf(const RtScene& s, const RtMaterial& m, const RtSurface& 
     b.glossLights = 0;
     b.aniso = 0; b.ax = b.ay = 1.0f; b.T = rtV(1.0f, 0.0f, 0.0f);
     b.coat = 0.0f; b.coatAlpha = 1.0f; b.baseK = 1.0f;
-    b.ldsSeed = 0u; b.ldsK = 0; b.ldsPair = 0;
+    b.ldsSeed = 0u; b.ldsK = 0; b.ldsPair = 0; b.tag = 0; b.ownLight = false;
+    b.F90 = rtV(1.0f, 1.0f, 1.0f);
     if (!b.pbr)
     {
         b.kd = base;
         b.kt = rtTranslColor(s, m, sf);
         b.specular = m.specular; b.specLevel = specLevel; b.specExp = m.specExp;
+#if RT_LEVEL < 1
+        if (m.flags & RT_MF_STDMAPS)
+        {
+            b.specular = rtSlotColor(s, m.metalMap, sf, m.specular);
+            RtVec3 c; float a;
+            if (rtSlotSample(s, m.roughMap, sf, c, a))
+            {
+                float k = rtClamp01(m.roughMap.amount), g = 0.1f * (logf(rtMaxf(m.specExp, 1.0f)) * 1.442695041f - 1.0f);
+                g = g * (1.0f - k) + rtSlotMono(s, m, m.roughMap, c, a) * k;
+                b.specExp = powf(2.0f, 1.0f + 10.0f * rtClamp01(g));
+            }
+        }
+#endif
         b.F0 = rtV(0.0f, 0.0f, 0.0f); b.alpha = 1.0f; b.alphaT = 1.0f; b.trans = 0.0f; b.transTint = b.F0;
         b.msComp = 1.0f;
         return;
@@ -2138,7 +2474,7 @@ RT_FUNC void rtMakeBsdf(const RtScene& s, const RtMaterial& m, const RtSurface& 
     float metal = rtClamp01(rtSlotScalar(s, m.metalMap, sf, m.metallic));
     float rough = rtClamp01(rtSlotScalar(s, m.roughMap, sf, m.roughness));
     float trans = rtClamp01(m.transmission) * (1.0f - metal);
-    if (m.sssRadius > 0.0f) trans = 1.0f - metal;   // subsurface: all light goes in (rtShadeTask walks it)
+    if (RT_L1(m.sssRadius > 0.0f)) trans = 1.0f - metal;   // subsurface: all light goes in (rtShadeTask walks it)
     b.alpha = rtMaxf(rough * rough, 0.002f);
     b.alphaT = b.alpha;
     b.ax = b.ay = b.alpha;
@@ -2147,22 +2483,55 @@ RT_FUNC void rtMakeBsdf(const RtScene& s, const RtMaterial& m, const RtSurface& 
     b.msComp = 1.0f / rtMaxf(E, 0.2f);
     b.F0 = rtV(f0, f0, f0) * (1.0f - metal) + base * metal;
     RtVec3 F = rtSchlick(b.F0, ndv);
+#if RT_LEVEL < 1
+    const RtMatExtra* x = m.extra ? &s.matExtra[m.extra - 1] : 0;
+    if (x && rtSlotOn(x->reflGlossMap))
+    {
+        rough = 1.0f - rtClamp01(rtSlotScalar(s, x->reflGlossMap, sf, 1.0f - rough));
+        b.alpha = b.alphaT = b.ax = b.ay = rtMaxf(rough * rough, 0.002f);
+        b.msComp = 1.0f / rtMaxf(1.0f - 0.684f * powf(b.alpha, 1.26f), 0.2f);
+    }
+    if (m.refl90 > 0.0f)
+    {
+        RtVec3 rc = (m.flags & RT_MF_REFLMETAL) ? m.reflCol * base : m.reflCol;
+        if (x) rc = rtSlotColor(s, x->reflColMap, sf, rc);
+        b.F0 = rc * m.refl0; b.F90 = rc * m.refl90;
+        float k = 1.0f - rtClamp01(ndv); k = k * k * k * k * k;
+        F = b.F0 + (b.F90 - b.F0) * k;
+        if (m.flags & RT_MF_REFLMETAL)
+        {
+            // Measured from Arch & Design's metal: what is left for the diffuse colour.
+            float u = 1.0f - (m.refl0 + (m.refl90 - m.refl0) * k);
+            u = rtClamp01(1.0f - u * u);
+            F = rtV(u, u, u);
+        }
+    }
+    if (m.flags & RT_MF_TRANSCOL) b.alphaT = rtMaxf(m.transRough * m.transRough, 0.002f);
+    if (x && rtSlotOn(x->refrGlossMap))
+    {
+        float r = 1.0f - rtClamp01(rtSlotScalar(s, x->refrGlossMap, sf, 1.0f - m.transRough));
+        b.alphaT = rtMaxf(r * r, 0.002f);
+    }
+#endif
     float notF = 1.0f - rtMax3(F);
     RtVec3 kdAll = base * ((1.0f - metal) * (1.0f - trans) * notF);
     b.kd = kdAll * (1.0f - rtClamp01(m.translMix));
     b.kt = m.translMix > 0.0f ? kdAll * rtTranslColor(s, m, sf) : rtV(0.0f, 0.0f, 0.0f);
     b.trans = trans * notF;
-    b.transTint = m.sssRadius > 0.0f ? rtV(1.0f, 1.0f, 1.0f) : base;
+    b.transTint = RT_L1(m.sssRadius > 0.0f) ? rtV(1.0f, 1.0f, 1.0f) : base;
+#if RT_LEVEL < 1
+    if (m.flags & RT_MF_TRANSCOL) b.transTint = x ? rtSlotColor(s, x->refrColMap, sf, m.transCol) : m.transCol;
+#endif
     b.specular = rtV(0.0f, 0.0f, 0.0f); b.specLevel = 0.0f; b.specExp = 0.0f;
     // Sheen: a soft rim at grazing angles (velvet, cloth).
-    if (m.sheen > 0.0f)
+    if (RT_L1(m.sheen > 0.0f))
     {
         float f = 1.0f - ndv; f = f * f; f = f * f;
         b.kd = b.kd + (base * 0.5f + rtV(0.5f, 0.5f, 0.5f)) * (rtClamp01(m.sheen) * f * (1.0f - metal));
     }
     // Clear coat: a smooth dielectric layer on top (IOR 1.5); what it
     // reflects doesn't reach the base.
-    if (m.coat > 0.0f)
+    if (RT_L1(m.coat > 0.0f))
     {
         b.coat = rtClamp01(m.coat);
         b.coatAlpha = rtMaxf(m.coatAlpha, 0.002f);
@@ -2255,7 +2624,7 @@ RT_FUNC_CALL void rtLds2(unsigned int seed, int k, int pair, float& u, float& v)
 RT_FUNC void rtAnisoFrame(const RtScene& s, const RtMaterial& m, const RtSurface& sf, RtVec3 N, RtBsdf& b)
 {
     float k = rtClamp01(m.anisotropy);
-    if (!b.pbr || k <= 0.0f) return;
+    if (RT_LEVEL >= 2 || !b.pbr || k <= 0.0f) return;
     RtVec3 T, B;
     const RtTriUV& t = s.uvs[sf.tri];
     float du1 = t.u1 - t.u0, dv1 = t.v1 - t.v0, du2 = t.u2 - t.u0, dv2 = t.v2 - t.v0;
@@ -2280,7 +2649,7 @@ RT_FUNC void rtAnisoFrame(const RtScene& s, const RtMaterial& m, const RtSurface
 // GGX normal distribution, anisotropic when the material is.
 RT_FUNC float rtSpecD(const RtBsdf& b, RtVec3 N, RtVec3 H, float ndh)
 {
-    if (!b.aniso) return rtGgxD(ndh, b.alpha * b.alpha);
+    if (!RT_L2(b.aniso)) return rtGgxD(ndh, b.alpha * b.alpha);
     const float kPi = 3.14159265358979f;
     RtVec3 Bt = rtCross(N, b.T);
     float hx = rtDot(H, b.T) / b.ax, hy = rtDot(H, Bt) / b.ay;
@@ -2303,14 +2672,14 @@ RT_FUNC float rtG1(float c, float alpha) { float k = alpha * 0.5f; return c / (c
 // Shadowing-masking, matching rtGgxG when isotropic.
 RT_FUNC float rtSpecG(const RtBsdf& b, RtVec3 N, RtVec3 V, RtVec3 L, float ndv, float ndl)
 {
-    if (!b.aniso) return rtGgxG(ndv, ndl, b.alpha);
+    if (!RT_L2(b.aniso)) return rtGgxG(ndv, ndl, b.alpha);
     return rtG1(ndv, rtAnisoAlpha(b, N, V)) * rtG1(ndl, rtAnisoAlpha(b, N, L));
 }
 
 // Samples a microfacet normal with pdf rtSpecD * (N.H).
 RT_FUNC RtVec3 rtSpecSampleH(const RtBsdf& b, RtVec3 N, float r1, float r2)
 {
-    if (!b.aniso) return rtGgxSampleH(N, b.alpha, r1, r2);
+    if (!RT_L2(b.aniso)) return rtGgxSampleH(N, b.alpha, r1, r2);
     const float kTwoPi = 6.28318530718f;
     float sl = sqrtf(r2 / rtMaxf(1.0f - r2, 1e-7f));
     float phi = kTwoPi * r1;
@@ -2321,17 +2690,36 @@ RT_FUNC RtVec3 rtSpecSampleH(const RtBsdf& b, RtVec3 N, float r1, float r2)
 // How strongly a material glows, for picking glowing triangles to sample.
 RT_FUNC float rtEmitLevel(const RtMaterial& m)
 {
+    if (m.flags & RT_MF_SIMAP) return 0.0f;      // (which parts glow is only known on hitting them)
     float e = 0.3f * m.selfIllum.x + 0.59f * m.selfIllum.y + 0.11f * m.selfIllum.z;
     if (m.emissionMap.tex >= 0 || m.emissionMap.proc >= 0)
         e = rtMaxf(e, m.emissionStrength * m.emissionMap.amount);
     return e;
 }
 
+// Standard, Self-Illumination as an amount: the share of the lighting it replaces.
+RT_FUNC float rtSelfIllum(const RtScene& s, const RtMaterial& m, const RtSurface& sf)
+{
+    float v = m.selfIllumAmt;
+#if RT_LEVEL < 1
+    if (m.flags & RT_MF_SIMAP)
+    {
+        RtVec3 c; float a;
+        if (rtSlotSample(s, m.emissionMap, sf, c, a))
+        {
+            float k = rtClamp01(m.emissionMap.amount);
+            v = v * (1.0f - k) + rtSlotMono(s, m, m.emissionMap, c, a) * k;
+        }
+    }
+#endif
+    return rtClamp01(v);
+}
+
 // Emitted light (Standard self-illumination or PBR emission).
 RT_FUNC RtVec3 rtEmission(const RtScene& s, const RtMaterial& m, const RtSurface& sf)
 {
-    if (m.model == RT_MODEL_STANDARD && m.selfIllumAmt > 0.0f)
-        return rtDiffuseColor(s, m, sf) * rtClamp01(m.selfIllumAmt);
+    if (m.model == RT_MODEL_STANDARD && (m.selfIllumAmt > 0.0f || (m.flags & RT_MF_SIMAP)))
+        return rtDiffuseColor(s, m, sf) * rtSelfIllum(s, m, sf);
     RtVec3 c; float a;
     if (rtSlotSample(s, m.emissionMap, sf, c, a))
     {
@@ -2490,23 +2878,43 @@ RT_FUNC float rtIesLookup(const RtScene& s, const RtLight& L, RtVec3 w)
     return a * (1.0f - th) + b * th;
 }
 
-RT_FUNC float rtLightSample(const RtScene& s, const RtLight& L, RtVec3 P, float r1, float r2, RtVec3& toLight, float& dist)
+// time: in the shutter, for lights that move (motion blur).
+RT_FUNC float rtLightSample(const RtScene& s, const RtLight& L, RtVec3 P, float r1, float r2, RtVec3& toLight, float& dist,
+                            float time = 0.5f)
 {
-    RtVec3 lp = L.pos;
+    RtVec3 Lpos = L.pos, Ldir = L.dir, Lax = L.ax, Lay = L.ay;
+#if RT_LEVEL < 1
+    if (L.moving)
+    {
+        Lpos = Lpos + (L.posB - Lpos) * time;
+        Ldir = rtNormalize(Ldir + (L.dirB - Ldir) * time);
+        Lax = Lax + (L.axB - Lax) * time;
+        Lay = Lay + (L.ayB - Lay) * time;
+    }
+#endif
+    RtVec3 lp = Lpos;
+#if RT_LEVEL < 1
+    if (L.fireNum > 0)
+    {
+        int k = (int)(r1 * L.fireNum);
+        lp = Lpos = s.firePts[L.firePt + (k < L.fireNum ? k : L.fireNum - 1)];
+    }
+    else
+#endif
     if (L.shape == RT_SHAPE_RECT)
-        lp = lp + L.ax * (2.0f * r1 - 1.0f) + L.ay * (2.0f * r2 - 1.0f);
+        lp = lp + Lax * (2.0f * r1 - 1.0f) + Lay * (2.0f * r2 - 1.0f);
     else if (L.shape == RT_SHAPE_LINE)
-        lp = lp + L.ax * (2.0f * r1 - 1.0f);
+        lp = lp + Lax * (2.0f * r1 - 1.0f);
     else if (L.shape == RT_SHAPE_DISC || L.shape == RT_SHAPE_SPHERE)
     {
         const float kTwoPi = 6.28318530718f;
         float r = sqrtf(r1) * L.radius, phi = kTwoPi * r2;
         if (L.shape == RT_SHAPE_DISC)
-            lp = lp + rtNormalize(L.ax) * (r * cosf(phi)) + rtNormalize(L.ay) * (r * sinf(phi));
+            lp = lp + rtNormalize(Lax) * (r * cosf(phi)) + rtNormalize(Lay) * (r * sinf(phi));
         else
         {
             // Disc facing P approximates the sphere's silhouette.
-            RtVec3 n = rtNormalize(P - L.pos), T, B;
+            RtVec3 n = rtNormalize(P - Lpos), T, B;
             rtBasis(n, T, B);
             lp = lp + T * (r * cosf(phi)) + B * (r * sinf(phi));
         }
@@ -2515,12 +2923,12 @@ RT_FUNC float rtLightSample(const RtScene& s, const RtLight& L, RtVec3 P, float 
     float atten = 1.0f;
     if (L.type == RT_LIGHT_DIRECT)
     {
-        toLight = -L.dir;
+        toLight = -Ldir;
         dist = RT_INF;
         if (!L.overshoot)
         {
-            RtVec3 rel = P - L.pos;
-            RtVec3 axial = L.dir * rtDot(rel, L.dir);
+            RtVec3 rel = P - Lpos;
+            RtVec3 axial = Ldir * rtDot(rel, Ldir);
             float r = rtLength(rel - axial);
             atten *= 1.0f - rtSmoothstep(L.hot, L.fall, r);
         }
@@ -2532,11 +2940,15 @@ RT_FUNC float rtLightSample(const RtScene& s, const RtLight& L, RtVec3 P, float 
     toLight = dist > 0.0f ? d * (1.0f / dist) : rtV(0.0f, 0.0f, 1.0f);
 
     // Cone and decay are measured from the light's centre, as in Max.
-    RtVec3 dc = L.pos - P;
+    RtVec3 dc = Lpos - P;
     float distC = rtLength(dc);
+#if RT_LEVEL < 1
+    const float md = L.fireNum > 0 ? L.radius : L.minDist;
+    if (distC < md) { atten *= distC * distC / (md * md); }
+#endif
     if (L.type == RT_LIGHT_SPOT && !L.overshoot)
     {
-        float c = distC > 0.0f ? rtDot(-dc * (1.0f / distC), L.dir) : 1.0f;
+        float c = distC > 0.0f ? rtDot(-dc * (1.0f / distC), Ldir) : 1.0f;
         atten *= rtSmoothstep(L.fall, L.hot, c);
     }
     if (L.decay == 3 && L.decayRadius > 0.0f)
@@ -2557,8 +2969,8 @@ RT_FUNC float rtLightSample(const RtScene& s, const RtLight& L, RtVec3 P, float 
     {
         // Lambertian emitter: the sphere from its centre, other shapes from
         // the sampled point.
-        RtVec3 out = L.shape == RT_SHAPE_SPHERE ? (distC > 0.0f ? -dc * (1.0f / distC) : L.dir) : -toLight;
-        atten *= rtMaxf(0.0f, rtDot(L.dir, out));
+        RtVec3 out = L.shape == RT_SHAPE_SPHERE ? (distC > 0.0f ? -dc * (1.0f / distC) : Ldir) : -toLight;
+        atten *= rtMaxf(0.0f, rtDot(Ldir, out));
     }
     if (L.nearField && L.shape != RT_SHAPE_POINT && L.shape != RT_SHAPE_SPHERE)
     {
@@ -2586,7 +2998,7 @@ RT_FUNC void rtHitGeometry(const RtScene& s, const RtHit& h, RtVec3& e1, RtVec3&
     const float *xo, *xw;
     float bo[12], bw[12];
     rtInstanceXform(s, h.inst, h.time, xo, xw, bo, bw);
-    if (I.deformed && s.deformTris)
+    if (RT_L2(I.deformed && s.deformTris))
     {
         RtTri lt = rtLerpTri(tr, s.deformTris[h.tri + I.deformOff], h.time);
         e1 = rtXformDir(xo, lt.e1);
@@ -2632,7 +3044,7 @@ RT_FUNC float rtTransmits(const RtMaterial& m)
 
 RT_FUNC bool rtIsOpaque(const RtMaterial& m)
 {
-    return m.opacity >= 1.0f && !rtSlotOn(m.opacityMap) && rtTransmits(m) <= 0.0f;
+    return m.opacity >= 1.0f && !rtSlotOn(m.opacityMap) && !(m.flags & RT_MF_VARY) && rtTransmits(m) <= 0.0f;
 }
 
 // Shadow triangles in a leaf. Multiplies their transmission into trans;
@@ -2660,11 +3072,46 @@ RT_FUNC RtVec3 rtAbsorbSigma(const RtMaterial& m)
 // exited sum the sigmas, to close an object the ray ends inside.
 struct RtShadowFog { float tau, entered, exited; };
 
+// How much light gets through one face of glass in a shadow ray (which goes
+// straight on): less at grazing angles (Fresnel), and on curved glass also less
+// towards the edge, where it bends the light away - a stand-in for the
+// shadow under a glass ball when caustics are off. Flat panes stay clear.
+RT_FUNC float rtGlassShade(const RtScene& s, int tri, float u, float v, const RtTri& tr, RtVec3 d, float ior)
+{
+    const RtTriShade& sh = s.shade[tri];
+    float dl = rtDot(d, d);
+    RtVec3 n;
+    bool curved = sh.n0 != sh.n1 || sh.n0 != sh.n2;
+    if (curved) n = rtOctDecode(sh.n0) * (1.0f - u - v) + rtOctDecode(sh.n1) * u + rtOctDecode(sh.n2) * v;
+    else n = rtCross(tr.e1, tr.e2);
+    float nl = rtDot(n, n);
+    if (nl <= 0.0f || dl <= 0.0f) return 1.0f;
+    float c = rtMinf(1.0f, fabsf(rtDot(n, d)) / sqrtf(nl * dl));
+    float f0 = (ior - 1.0f) / rtMaxf(ior + 1.0f, 1e-3f), k = 1.0f - c;
+    f0 = f0 * f0;
+    float T = 1.0f - (f0 + (1.0f - f0) * k * k * k * k * k);
+    if (curved && fabsf(ior - 1.0f) > 0.02f) T *= 0.15f + 0.85f * c * c;
+    return T;
+}
+
+// how: RT_SH_LIGHT: towards a light (not the sky or an ambient occlusion ray);
+// RT_SH_ONESIDED: only faces that look at the light cast shadows (2-Sided
+// Shadows off); from bit 8 up: 1 + the light's Exclude list.
+enum { RT_SH_LIGHT = 1, RT_SH_ONESIDED = 2 };
+RT_FUNC int rtShadowHow(const RtLight& L)
+{
+#if RT_LEVEL < 1
+    return RT_SH_LIGHT | ((L.flags & RT_LF_ONESIDED) ? RT_SH_ONESIDED : 0) | ((L.excl + 1) << 8);
+#else
+    return RT_SH_LIGHT | ((L.flags & RT_LF_ONESIDED) ? RT_SH_ONESIDED : 0);
+#endif
+}
+
 // (o, d) are in the leaf's space: world, or instance 'inst''s object space.
 RT_FUNC bool rtShadowLeaf(const RtScene& s, int first, int count, RtVec3 o, RtVec3 d, float maxDist,
-                          float& trans, RtShadowFog& fog, int inst, float time, bool lightRay)
+                          float& trans, RtShadowFog& fog, int inst, float time, int how)
 {
-    const RtTri* close = (inst >= 0 && s.instances[inst].deformed && s.deformTris)
+    const RtTri* close = RT_L2(inst >= 0 && s.instances[inst].deformed && s.deformTris)
                          ? s.deformTris + s.instances[inst].deformOff : 0;
     for (int i = first; i < first + count; i++)
     {
@@ -2673,12 +3120,27 @@ RT_FUNC bool rtShadowLeaf(const RtScene& s, int first, int count, RtVec3 o, RtVe
         if (!rtIntersectTri(tr, o, d, maxDist, t, u, v)) continue;
         const RtMaterial& m = s.materials[tr.material];
         if (m.noShadow) continue;
+        if ((how & RT_SH_ONESIDED) && rtCulled(s, s.tris[i], -d)) continue;
+#if RT_LEVEL < 1
+        if (how >= 256)
+        {
+            if (s.lightMask)
+            {
+                int tag = RT_TAG(inst >= 0 ? s.instances[inst].tag : s.shade[i].tag);
+                if (tag * 2 + 1 < s.numLightMask && ((s.lightMask[tag * 2 + 1] >> ((how >> 8) - 1)) & 1u)) continue;
+            }
+        }
+        const bool vary = rtSlotOn(m.opacityMap) || (m.flags & RT_MF_VARY) != 0;
+#else
+        const bool vary = rtSlotOn(m.opacityMap);
+#endif
         // With caustics, the light that glass lets through arrives as
         // photons (focused): the glass itself blocks the shadow ray.
-        float through = (lightRay && s.numPhotons > 0) ? 0.0f : rtTransmits(m);
-        if (rtIsOpaque(m) || (through <= 0.0f && m.opacity >= 1.0f && !rtSlotOn(m.opacityMap))) { trans = 0.0f; return false; }
+        float through = RT_L2((how & RT_SH_LIGHT) && s.numPhotons > 0) ? 0.0f : rtTransmits(m);
+        if (through > 0.0f) through *= rtGlassShade(s, i, u, v, tr, d, m.ior);
+        if (rtIsOpaque(m) || (through <= 0.0f && m.opacity >= 1.0f && !vary)) { trans = 0.0f; return false; }
         float op = m.opacity;
-        if (rtSlotOn(m.opacityMap))
+        if (vary)
         {
             RtHit h; h.t = t; h.u = u; h.v = v; h.tri = i; h.inst = inst; h.time = time;
             RtSurface sf;
@@ -2696,7 +3158,11 @@ RT_FUNC bool rtShadowLeaf(const RtScene& s, int first, int count, RtVec3 o, RtVe
             sf.P = pw;
             sf.N = rtDot(ng, dw) > 0.0f ? -ng : ng;
             sf.V = -rtNormalize(dw);
+#if RT_LEVEL < 1
+            op = (m.flags & RT_MF_VARY) ? rtOpacityAll(s, m, sf, rtDot(ng, dw) < 0.0f) : rtOpacity(s, m, sf);
+#else
             op = rtOpacity(s, m, sf);
+#endif
         }
         float block = rtClamp01(op) * (1.0f - through);
         trans *= 1.0f - block;
@@ -2721,7 +3187,7 @@ RT_FUNC bool rtShadowLeaf(const RtScene& s, int first, int count, RtVec3 o, RtVe
 // One BVH for a shadow ray (world, or an instance's mesh in object space).
 // Returns false once the ray is blocked.
 RT_FUNC_CALL bool rtShadowBVH(const RtScene& s, int root, RtVec3 P, RtVec3 dir, float maxDist,
-                              float& trans, RtShadowFog& fog, int inst, float time, bool lightRay)
+                              float& trans, RtShadowFog& fog, int inst, float time, int how)
 {
     RtVec3 invD = rtV(rtSafeInv(dir.x), rtSafeInv(dir.y), rtSafeInv(dir.z));
     int stack[RT_TRAVERSAL_STACK];
@@ -2737,12 +3203,12 @@ RT_FUNC_CALL bool rtShadowBVH(const RtScene& s, int root, RtVec3 P, RtVec3 dir, 
         bool hr = n.right >= 0 && rtIntersectBox(rmin, rmax, P, invD, maxDist, tr);
         if (hl && n.lcount > 0)
         {
-            if (!rtShadowLeaf(s, n.left, n.lcount, P, dir, maxDist, trans, fog, inst, time, lightRay)) return false;
+            if (!rtShadowLeaf(s, n.left, n.lcount, P, dir, maxDist, trans, fog, inst, time, how)) return false;
             hl = false;
         }
         if (hr && n.rcount > 0)
         {
-            if (!rtShadowLeaf(s, n.right, n.rcount, P, dir, maxDist, trans, fog, inst, time, lightRay)) return false;
+            if (!rtShadowLeaf(s, n.right, n.rcount, P, dir, maxDist, trans, fog, inst, time, how)) return false;
             hr = false;
         }
         if (hl && hr)
@@ -2759,11 +3225,24 @@ RT_FUNC_CALL bool rtShadowBVH(const RtScene& s, int root, RtVec3 P, RtVec3 dir, 
     return true;
 }
 
-RT_FUNC_CALL float rtShadow(const RtScene& s, RtVec3 P, RtVec3 dir, float maxDist, float time, bool lightRay)
+#if RT_LEVEL < 1
+RT_FUNC_CALL float rtVolumeT(const RtScene& s, RtVec3 P, RtVec3 dir, float maxDist);
+#endif
+RT_FUNC_TRACE float rtShadow(const RtScene& s, RtVec3 P, RtVec3 dir, float maxDist, float time, int how)
 {
     float trans = 1.0f;
     RtShadowFog fog; fog.tau = 0.0f; fog.entered = 0.0f; fog.exited = 0.0f;
-    if (s.worldRoot >= 0 && !rtShadowBVH(s, s.worldRoot, P, dir, maxDist, trans, fog, -1, time, lightRay)) return 0.0f;
+#ifdef RT_OPTIX
+    if (rtOptixOpaque())        // everything blocks light fully: one yes/no ray
+    {
+        if (rtOptixBlocked(P.x, P.y, P.z, dir.x, dir.y, dir.z, maxDist)) return 0.0f;
+#if RT_LEVEL < 1
+        if (s.numVolumes > 0) trans *= rtVolumeT(s, P, dir, maxDist);
+#endif
+        return trans;
+    }
+#endif
+    if (s.worldRoot >= 0 && !rtShadowBVH(s, s.worldRoot, P, dir, maxDist, trans, fog, -1, time, how)) return 0.0f;
     if (s.numInstances > 0 && s.numTlas > 0)
     {
         RtVec3 invD = rtV(rtSafeInv(dir.x), rtSafeInv(dir.y), rtSafeInv(dir.z));
@@ -2787,9 +3266,9 @@ RT_FUNC_CALL float rtShadow(const RtScene& s, RtVec3 P, RtVec3 dir, float maxDis
                 {
                     const RtInstance& I = s.instances[k];
                     RtVec3 P2, d2;
-                    if (I.motion < 0) { P2 = rtXform(I.w2o, P); d2 = rtXformDir(I.w2o, dir); }
+                    if (!RT_L2(I.motion >= 0)) { P2 = rtXform(I.w2o, P); d2 = rtXformDir(I.w2o, dir); }
                     else rtMotionRay(s.motions[I.motion], time, P, dir, P2, d2);
-                    if (!rtShadowBVH(s, I.root, P2, d2, maxDist, trans, fog, k, time, lightRay))
+                    if (!rtShadowBVH(s, I.root, P2, d2, maxDist, trans, fog, k, time, how))
                         return 0.0f;
                 }
                 if (side == 0) hl = false; else hr = false;
@@ -2813,26 +3292,76 @@ RT_FUNC_CALL float rtShadow(const RtScene& s, RtVec3 P, RtVec3 dir, float maxDis
         if (open > 0.0f && maxDist < RT_INF) fog.tau += open * maxDist;
         if (fog.tau > 0.0f) trans *= expf(-fog.tau);
     }
+#if RT_LEVEL < 1
+    if (s.numVolumes > 0) trans *= rtVolumeT(s, P, dir, maxDist);
+#endif
     return trans;
 }
 
+#if RT_LEVEL < 1
+RT_FUNC_CALL float rtCloudShadow(const RtScene& s, RtVec3 P);
+#endif
+
+#if RT_LEVEL < 1
+// A light's Projector Map at P: spots and directional lights like a slide,
+// omnis all around (as a spherical environment).
+RT_FUNC_CALL RtVec3 rtProjector(const RtScene& s, const RtLight& L, RtVec3 P)
+{
+    RtVec3 r = P - L.pos;
+    float x = rtDot(r, L.projX), y = rtDot(r, L.projY), z = rtDot(r, L.dir), u, v;
+    if (L.type == RT_LIGHT_OMNI)
+    {
+        RtVec3 d = rtNormalize(rtV(x, y, z));
+        u = 0.5f + atan2f(d.x, -d.z) * 0.159154943f;
+        v = 1.0f - acosf(rtMaxf(-1.0f, rtMinf(1.0f, d.y))) * 0.318309886f;
+    }
+    else
+    {
+        if (L.type == RT_LIGHT_SPOT)
+        {
+            if (z <= 0.0f) return rtV(0.0f, 0.0f, 0.0f);
+            x /= z; y /= z;
+        }
+        if (fabsf(x) > 1.0f || fabsf(y) > 1.0f) return rtV(0.0f, 0.0f, 0.0f);
+        u = 0.5f + 0.5f * x; v = 0.5f + 0.5f * y;
+    }
+    RtVec3 c; float a;
+    return rtSampleTexture(s, L.projTex, u, v, 0.0f, c, a) ? c : rtV(1.0f, 1.0f, 1.0f);
+}
+
+// Does the light's Exclude / Include list keep it off object 'tag'?
+RT_FUNC bool rtExcluded(const RtScene& s, const RtLight& L, int tag)
+{
+    return L.excl >= 0 && s.lightMask && tag * 2 < s.numLightMask && ((s.lightMask[tag * 2] >> L.excl) & 1u) != 0;
+}
+#endif
+
 // One light's direct light at P (its area samples included), times scale.
-RT_FUNC_CALL void rtOneLight(const RtScene& s, const RtLight& L, RtVec3 P, RtVec3 N, RtVec3 Ng,
+// lg: the light mixer's images, each getting its lights' share times lgW.
+RT_FUNC_TRACE void rtOneLight(const RtScene& s, const RtLight& L, RtVec3 P, RtVec3 N, RtVec3 Ng,
                              RtVec3 V, const RtBsdf& b, RtVec3 Pofs, RtVec3 Pback, bool translucent,
                              float ndv, float scale, unsigned int& rng, float time,
-                             RtVec3& col, RtVec3& spec)
+                             RtVec3& col, RtVec3& spec, RtVec3* lg, RtVec3 lgW)
 {
     const float kPi = 3.14159265358979f;
-    int n = (L.shape == RT_SHAPE_POINT) ? 1 : (s.lightSamples > 0 ? s.lightSamples : 1);
+#if RT_LEVEL < 1
+    if (rtExcluded(s, L, b.tag)) return;
+    const RtVec3 col0 = col, spec0 = spec;
+    RtVec3 slide = rtV(1.0f, 1.0f, 1.0f);
+    if (L.projTex >= 0) slide = rtProjector(s, L, P);
+#endif
+    int n = (L.shape == RT_SHAPE_POINT || RT_L1(L.minDist > 0.0f)) ? 1 : (s.lightSamples > 0 ? s.lightSamples : 1);   // (fire: many lights already)
     float inv = scale / n;
     for (int k = 0; k < n; k++)
     {
-        float r1 = n > 1 ? rtRand(rng) : 0.5f, r2 = n > 1 ? rtRand(rng) : 0.5f;
-        if (b.ldsSeed && n > 1) rtLds2(b.ldsSeed + (unsigned int)(&L - s.lights) * 7919u, b.ldsK * n + k, b.ldsPair, r1, r2);
+        bool soft = n > 1 || RT_L1(L.minDist > 0.0f);
+        float r1 = soft ? rtRand(rng) : 0.5f, r2 = soft ? rtRand(rng) : 0.5f;
+        if (RT_L1(b.ldsSeed && n > 1)) rtLds2(b.ldsSeed + (unsigned int)(&L - s.lights) * 7919u, b.ldsK * n + k, b.ldsPair, r1, r2);
         RtVec3 Ldir; float dist;
-        float att = rtLightSample(s, L, P, r1, r2, Ldir, dist) * inv;
+        float att = rtLightSample(s, L, P, r1, r2, Ldir, dist, time) * inv;
         if (att <= 0.0f) continue;
         float ndl = rtDot(N, Ldir);
+        float dark = 0.0f;          // Shadow Colour: how much of it shows
         bool back = false;
         if (ndl <= 0.0f || rtDot(Ng, Ldir) <= 0.0f)
         {
@@ -2844,18 +3373,44 @@ RT_FUNC_CALL void rtOneLight(const RtScene& s, const RtLight& L, RtVec3 P, RtVec
         if (L.shadows)
         {
             float tmax = (dist >= RT_INF) ? RT_INF : dist - 2.0f * s.eps;
-            if (tmax > 0.0f) att *= rtShadow(s, back ? Pback : Pofs, Ldir, tmax, time, true);
-            if (att <= 0.0f) continue;
+            if (tmax > 0.0f)
+            {
+                float vis = rtShadow(s, back ? Pback : Pofs, Ldir, tmax, time, rtShadowHow(L));
+#if RT_LEVEL < 1
+                if (L.shDens != 1.0f || rtMax3(L.shColor) > 0.0f)
+                {
+                    float d = L.shDens * (1.0f - vis);
+                    dark = att * d; vis = rtMaxf(0.0f, 1.0f - d);
+                }
+#endif
+                att *= vis;
+            }
+            if (att <= 0.0f && dark <= 0.0f) continue;
         }
+#if RT_LEVEL < 2
         if (L.atmos > 0.0f && s.numFogs > 0) att *= rtAtmosShadow(s, L, P, Ldir, dist);
+#endif
+#if RT_LEVEL < 1
+        if (s.cloudCover > 0.0f && L.type == RT_LIGHT_DIRECT && rtDot(Ldir, s.cloudSunDir) > 0.99f)
+            att *= rtCloudShadow(s, P);
+#endif
 
         RtVec3 lc = L.color * att;
+#if RT_LEVEL < 1
+        if (dark > 0.0f) lc = lc + L.shColor * dark;
+        if (L.projTex >= 0) lc = lc * slide;
+        if (L.flags & RT_LF_NODIFFUSE) { if (back) continue; }
+        else
+#endif
         if (back)
         {
             col = col + b.kt * lc * (-ndl);
             continue;
         }
-        col = col + b.kd * lc * ndl;
+        else col = col + b.kd * lc * ndl;
+#if RT_LEVEL < 1
+        if (L.flags & RT_LF_NOSPECULAR) continue;
+#endif
 
         RtVec3 H = rtNormalize(Ldir + V);
         float ndh = rtDot(N, H);
@@ -2872,7 +3427,7 @@ RT_FUNC_CALL void rtOneLight(const RtScene& s, const RtLight& L, RtVec3 P, RtVec
             RtVec3 F = rtSpecF(b, vdh);
             float specD = rtSpecD(b, N, H, ndh) * rtSpecG(b, N, V, Ldir, ndv, ndl) / (4.0f * ndv * ndl);
             spec = spec + F * lc * (specD * ndl * kPi);
-            if (b.coat > 0.0f)
+            if (RT_L1(b.coat > 0.0f))
             {
                 float f = 1.0f - vdh, Fc = 0.04f + 0.96f * f * f * f * f * f;
                 float Dc = rtGgxD(ndh, b.coatAlpha * b.coatAlpha);
@@ -2881,6 +3436,9 @@ RT_FUNC_CALL void rtOneLight(const RtScene& s, const RtLight& L, RtVec3 P, RtVec
             }
         }
     }
+#if RT_LEVEL < 1
+    if (lg && L.group >= 0) lg[L.group] = lg[L.group] + lgW * (col + spec - col0 - spec0);
+#endif
 }
 
 // Many lights: a light's rough unshadowed diffuse brightness at P (from the
@@ -2899,11 +3457,104 @@ RT_FUNC float rtLightEstimate(const RtScene& s, const RtLight& L, RtVec3 P, RtVe
     return e;
 }
 
+#if RT_LEVEL < 1
+// How much light a tree node may bring to P.
+RT_FUNC float rtLightNodeWeight(const RtLightNode& n, RtVec3 P)
+{
+    RtVec3 c = rtVMax(n.bmin, rtVMin(n.bmax, P)) - P;          // nearest point of the box
+    RtVec3 h = (n.bmax - n.bmin) * 0.5f;
+    RtVec3 m = (n.bmin + n.bmax) * 0.5f - P;
+    float d2 = rtMaxf(rtMaxf(rtDot(c, c), 0.25f * rtDot(m, m)), rtMaxf(0.25f * rtDot(h, h), 1e-6f));
+    return n.even + n.decay / d2;
+}
+
+// Picks a light for the point P by walking down the light tree; p: the
+// chance of this light being picked. u: a random number 0..1.
+RT_FUNC_CALL int rtPickLight(const RtScene& s, RtVec3 P, float u, unsigned int& rng, float& p)
+{
+    int k = 0;
+    p = 1.0f;
+    for (int guard = 0; guard < 64; guard++)
+    {
+        const RtLightNode& n = s.lightTree[k];
+        if (n.left < 0) return ~n.left;
+        float a = rtLightNodeWeight(s.lightTree[n.left], P), b = rtLightNodeWeight(s.lightTree[n.right], P);
+        float q = a + b > 0.0f ? a / (a + b) : 0.5f;
+        q = rtMinf(0.98f, rtMaxf(0.02f, q));
+        if (u < q) { k = n.left; p *= q; u = u / q; }
+        else { k = n.right; p *= 1.0f - q; u = (u - q) / (1.0f - q); }
+        if (u >= 0.999999f || u <= 0.0f) u = rtRand(rng);
+    }
+    return 0;
+}
+
+// Light scattered towards the ray (direction of travel dir) at a point X in
+// haze or smoke: every light, weighted by the phase function (asymmetry g).
+RT_FUNC_TRACE RtVec3 rtScatterLight(const RtScene& s, RtVec3 X, RtVec3 dir, float g, unsigned int& rng, float time,
+                                    RtVec3* lg, RtVec3 lgW)
+{
+    RtVec3 Ls = rtV(0.0f, 0.0f, 0.0f);
+    bool tree = s.numLightTree > 0;
+    int extra = tree ? (s.lightPicks > 0 ? s.lightPicks : 8) : 0;
+    int n = tree ? s.numLightDistant + extra : s.numLights;
+    const float u0 = tree ? rtRand(rng) : 0.0f;
+    // Fire's own lights are many and close: one of them, picked by its brightness here.
+    float fireSum = 0.0f, fireW = 0.0f; int fire = -1;
+    if (!tree && s.fireLit)
+    {
+        for (int k = 0; k < s.numLights; k++)
+        {
+            const RtLight& L = s.lights[k];
+            if (L.minDist <= 0.0f) continue;
+            RtVec3 d = L.pos - X;
+            float w = rtLuminance(L.color) / rtMaxf(rtDot(d, d), L.minDist * L.minDist);
+            fireSum += w;
+            if (rtRand(rng) * fireSum < w) { fire = k; fireW = w; }
+        }
+    }
+    for (int k = 0; k < n; k++)
+    {
+        float scale = 1.0f;
+        int li = k;
+        if (tree && k < s.numLightDistant) li = s.lightDistant[k];
+        else if (tree)
+        {
+            float p;
+            li = rtPickLight(s, X, (k - s.numLightDistant + u0) / extra, rng, p);
+            scale = 1.0f / (p * extra);
+        }
+        const RtLight& L = s.lights[li];
+        if (L.minDist > 0.0f && fireSum > 0.0f)
+        {
+            if (li != fire) continue;
+            scale = fireSum / fireW;
+        }
+        RtVec3 Ld; float ld;
+        float att = rtLightSample(s, L, X, rtRand(rng), rtRand(rng), Ld, ld, time);
+        if (att <= 0.0f) continue;
+        if (L.shadows)
+        {
+            float tm = (ld >= RT_INF) ? RT_INF : ld - 2.0f * s.eps;
+            if (tm > 0.0f) att *= rtShadow(s, X, Ld, tm, time, rtShadowHow(L));
+            if (att <= 0.0f) continue;
+        }
+        if (s.cloudCover > 0.0f && L.type == RT_LIGHT_DIRECT && rtDot(Ld, s.cloudSunDir) > 0.99f)
+            att *= rtCloudShadow(s, X);
+        RtVec3 c = L.color * (scale * att * rtHgPhase(rtDot(dir, Ld), g));
+        if (L.projTex >= 0) c = c * rtProjector(s, L, X);
+        Ls = Ls + c;
+        if (lg && L.group >= 0) lg[L.group] = lg[L.group] + lgW * c;
+    }
+    return Ls;
+}
+#endif
+
 // Direct lighting from the scene's lights (area lights are sampled
 // several times for soft shadows).
-RT_FUNC_CALL RtVec3 rtDirectLight(const RtScene& s, RtVec3 P, RtVec3 N, RtVec3 Ng,
+RT_FUNC_TRACE RtVec3 rtDirectLight(const RtScene& s, RtVec3 P, RtVec3 N, RtVec3 Ng,
                              RtVec3 V, const RtBsdf& b, RtVec3 emission, unsigned int& rng,
-                             RtVec3* specOut = 0, float time = 0.5f, RtVec3* glossOut = 0)
+                             RtVec3* specOut = 0, float time = 0.5f, RtVec3* glossOut = 0,
+                             RtVec3* lg = 0, RtVec3 lgW = rtV(0.0f, 0.0f, 0.0f))
 {
     RtVec3 spec = rtV(0.0f, 0.0f, 0.0f);    // specular highlights, for render elements
     RtVec3 gloss = spec;                    // glowing objects in glossy reflections
@@ -2914,10 +3565,64 @@ RT_FUNC_CALL RtVec3 rtDirectLight(const RtScene& s, RtVec3 P, RtVec3 N, RtVec3 N
     RtVec3 col = b.kd * s.ambient + emission;
     float ndv = rtMaxf(rtDot(N, V), 1e-4f);
     int picks = s.lightPicks;
+#if RT_LEVEL < 1
+    if (b.ownLight) {}
+    else if (s.numLightTree > 0)
+    {
+        // Thousands of lights: the distant ones each, the others through the tree.
+        for (int k = 0; k < s.numLightDistant; k++)
+            rtOneLight(s, s.lights[s.lightDistant[k]], P, N, Ng, V, b, Pofs, Pback, translucent, ndv, 1.0f, rng, time, col, spec, lg, lgW);
+        if (picks <= 0) picks = 8;
+        const float u0 = rtRand(rng), step = 1.0f / (4 * picks);     // spread evenly over the tree
+        for (int k = 0; k < picks; k++)
+        {
+            // Four suggestions from the tree, one kept in proportion to how
+            // bright it is here (resampled importance sampling: same average).
+            int chosen = -1; float sum = 0.0f, best = 0.0f;
+            for (int c = 0; c < 4; c++)
+            {
+                float p;
+                int li = rtPickLight(s, P, (4 * k + c + u0) * step, rng, p);
+                bool cand; float e = rtLightEstimate(s, s.lights[li], P, N, translucent, cand);
+                if (!cand) continue;
+                e = rtMaxf(e, 1e-4f * fabsf(rtLuminance(s.lights[li].color)) + 1e-12f);
+                float w = e / p;
+                sum += w;
+                if (rtRand(rng) * sum < w) { chosen = li; best = e; }
+            }
+            if (chosen >= 0)
+                rtOneLight(s, s.lights[chosen], P, N, Ng, V, b, Pofs, Pback, translucent, ndv, sum / (4.0f * best * picks), rng, time, col, spec, lg, lgW);
+        }
+    }
+    else
+#endif
     if (picks <= 0 || s.numLights <= 2 * picks)
     {
+        // Fire is up to eight lights a volume, each with a shadow ray through its own
+        // smoke: with GI (many samples) two of them, picked by their brightness here.
+        const bool pickFire = RT_L1(s.fireLit && s.giEnabled);
         for (int li = 0; li < s.numLights; li++)
-            rtOneLight(s, s.lights[li], P, N, Ng, V, b, Pofs, Pback, translucent, ndv, 1.0f, rng, time, col, spec);
+            if (!pickFire || s.lights[li].minDist <= 0.0f)
+                rtOneLight(s, s.lights[li], P, N, Ng, V, b, Pofs, Pback, translucent, ndv, 1.0f, rng, time, col, spec, lg, lgW);
+#if RT_LEVEL < 1
+        for (int k = 0; pickFire && k < 2; k++)
+        {
+            int chosen = -1; float sum = 0.0f, best = 0.0f;
+            for (int li = 0; li < s.numLights; li++)
+            {
+                const RtLight& L = s.lights[li];
+                if (L.minDist <= 0.0f) continue;
+                RtVec3 d = L.pos - P;
+                float d2 = rtMaxf(rtDot(d, d), L.minDist * L.minDist);
+                // (A part evenly: lights with an extent can reach over the edge.)
+                float w = rtLuminance(L.color) / d2 * (0.2f + rtMaxf(translucent ? fabsf(rtDot(N, d)) : rtDot(N, d), 0.0f) / sqrtf(d2));
+                sum += w;
+                if (rtRand(rng) * sum < w) { chosen = li; best = w; }
+            }
+            if (chosen >= 0)
+                rtOneLight(s, s.lights[chosen], P, N, Ng, V, b, Pofs, Pback, translucent, ndv, 0.5f * sum / best, rng, time, col, spec, lg, lgW);
+        }
+#endif
     }
     else
     {
@@ -2940,7 +3645,7 @@ RT_FUNC_CALL RtVec3 rtDirectLight(const RtScene& s, RtVec3 P, RtVec3 N, RtVec3 N
             ci++;
             if (C <= picks)
             {
-                rtOneLight(s, s.lights[li], P, N, Ng, V, b, Pofs, Pback, translucent, ndv, 1.0f, rng, time, col, spec);
+                rtOneLight(s, s.lights[li], P, N, Ng, V, b, Pofs, Pback, translucent, ndv, 1.0f, rng, time, col, spec, lg, lgW);
                 continue;
             }
             float p = E > 0.0f ? 0.9f * e / E + 0.1f / C : 1.0f / C;
@@ -2949,7 +3654,7 @@ RT_FUNC_CALL RtVec3 rtDirectLight(const RtScene& s, RtVec3 P, RtVec3 N, RtVec3 N
             while (j < picks && (j + u0) / picks < hi) { j++; k++; }
             cum = hi;
             if (k > 0)
-                rtOneLight(s, s.lights[li], P, N, Ng, V, b, Pofs, Pback, translucent, ndv, k / (picks * p), rng, time, col, spec);
+                rtOneLight(s, s.lights[li], P, N, Ng, V, b, Pofs, Pback, translucent, ndv, k / (picks * p), rng, time, col, spec, lg, lgW);
         }
     }
 
@@ -2958,13 +3663,13 @@ RT_FUNC_CALL RtVec3 rtDirectLight(const RtScene& s, RtVec3 P, RtVec3 N, RtVec3 N
     if (s.giEnabled && s.numEmit > 0 && s.emitTotal > 0.0f && (rtMax3(b.kd) > 0.0f || translucent || b.glossLights))
     {
         float r = rtRand(rng), ldsU;
-        if (b.ldsSeed) rtLds2(b.ldsSeed, b.ldsK, b.ldsPair + 1, r, ldsU);
+        if (RT_L1(b.ldsSeed)) rtLds2(b.ldsSeed, b.ldsK, b.ldsPair + 1, r, ldsU);
         int k = rtCdfSearch(s.emitCdf, s.numEmit, r);
         int ti = s.emitTris[k];
         const RtTri& et = s.tris[ti];
         const RtMaterial& em = s.materials[et.material];
         float a1 = rtRand(rng), a2 = rtRand(rng);
-        if (b.ldsSeed) rtLds2(b.ldsSeed, b.ldsK, b.ldsPair + 2, a1, a2);
+        if (RT_L1(b.ldsSeed)) rtLds2(b.ldsSeed, b.ldsK, b.ldsPair + 2, a1, a2);
         float sq = sqrtf(a1);
         float bu = sq * (1.0f - a2), bv = sq * a2;
         RtVec3 Q = et.v0 + et.e1 * bu + et.e2 * bv;
@@ -3032,14 +3737,410 @@ RT_FUNC_CALL RtVec3 rtDirectLight(const RtScene& s, RtVec3 P, RtVec3 N, RtVec3 N
 // RT_AOV_AO: ambient occlusion of the first surface (1 = open, sky = 1),
 // only when RtScene::aoDist > 0.
 enum { RT_AOV_DIFFUSE = 0, RT_AOV_SPECULAR, RT_AOV_REFLECT, RT_AOV_REFRACT, RT_AOV_EMIT,
-       RT_AOV_BACKGROUND, RT_AOV_LIGHTING, RT_AOV_AO, RT_AOV_COUNT };
+       RT_AOV_BACKGROUND, RT_AOV_LIGHTING, RT_AOV_AO, RT_AOV_COUNT,
+       // Only when wanted (RtScene::numAov): x = shadow (1 = no light arrives),
+       // y, z = velocity in pixels per frame; then the light mixer's images.
+       RT_AOV_EXTRA = RT_AOV_COUNT, RT_AOV_GROUPS, RT_AOV_MAX = RT_AOV_GROUPS + RT_MAX_GROUPS };
 
 RT_FUNC void rtAovAdd(RtVec3* aov, int cat, RtVec3 c, RtVec3 litInv)
 {
-    if (!aov) return;
+    if (RT_LEVEL >= 2 || !aov) return;
     aov[cat] = aov[cat] + c;
     if (cat == RT_AOV_DIFFUSE) aov[RT_AOV_LIGHTING] = aov[RT_AOV_LIGHTING] + c * litInv;
 }
+
+#if RT_LEVEL < 1
+// How much of the light that could fall on P does (1 = no shadow): for the
+// Shadow element and Matte/Shadow. colour: what Shadow Colours add.
+RT_FUNC_TRACE float rtShadowRatio(const RtScene& s, RtVec3 P, RtVec3 N, RtVec3 Ng, int tag, unsigned int& rng, float time,
+                                  RtVec3& colour)
+{
+    float all = 0.0f, lit = 0.0f;
+    colour = rtV(0.0f, 0.0f, 0.0f);
+    RtVec3 Pofs = P + Ng * s.eps;
+    bool tree = s.numLightTree > 0;
+    int extra = tree ? 8 : 0, n = tree ? s.numLightDistant + extra : s.numLights;
+    float u0 = tree ? rtRand(rng) : 0.0f;
+    for (int k = 0; k < n; k++)
+    {
+        float scale = 1.0f;
+        int li = k;
+        if (tree && k < s.numLightDistant) li = s.lightDistant[k];
+        else if (tree)
+        {
+            float p;
+            li = rtPickLight(s, P, (k - s.numLightDistant + u0) / extra, rng, p);
+            scale = 1.0f / (p * extra);
+        }
+        const RtLight& L = s.lights[li];
+        if (rtExcluded(s, L, tag)) continue;
+        RtVec3 d; float dist;
+        float e = rtLightSample(s, L, P, rtRand(rng), rtRand(rng), d, dist, time);
+        float ndl = rtDot(N, d);
+        if (e <= 0.0f || ndl <= 0.0f || rtDot(Ng, d) <= 0.0f) continue;
+        e *= scale * ndl * fabsf(rtLuminance(L.color));
+        all += e;
+        float vis = 1.0f, tmax = dist >= RT_INF ? RT_INF : dist - 2.0f * s.eps;
+        if (L.shadows && tmax > 0.0f) vis = rtShadow(s, Pofs, d, tmax, time, rtShadowHow(L));
+        float dk = L.shDens * (1.0f - vis);
+        lit += e * rtMaxf(0.0f, 1.0f - dk);
+        colour = colour + L.shColor * (e * dk);
+    }
+    if (s.giEnabled && s.skyMult > 0.0f)
+    {
+        RtVec3 d; float pdf = 0.0f, e;
+        if (s.envCdfW > 0) { d = rtSkySample(s, rtRand(rng), rtRand(rng), pdf); e = pdf > 0.0f ? rtMaxf(rtDot(N, d), 0.0f) * 0.318309886f / pdf : 0.0f; }
+        else { d = rtCosineSample(N, rtRand(rng), rtRand(rng)); e = 1.0f; }
+        e *= rtLuminance(rtSkyRadiance(s, d));
+        if (e > 0.0f && rtDot(Ng, d) > 0.0f)
+        {
+            all += e;
+            lit += e * rtShadow(s, Pofs, d, RT_INF, time);
+        }
+    }
+    if (all <= 0.0f) return 1.0f;
+    colour = colour * (1.0f / all);
+    return rtMinf(1.0f, lit / all);
+}
+
+// Where a world point is on the screen at a shutter time (false: behind the camera).
+RT_FUNC bool rtProject(const RtCamera& c, RtVec3 P, float time, float& sx, float& sy)
+{
+    RtVec3 r0 = c.row0, r1 = c.row1, r2 = c.row2, tr = c.trans;
+    if (c.moving)
+    {
+        r0 = rtNormalize(r0 + (c.row0b - r0) * time);
+        r1 = rtNormalize(r1 + (c.row1b - r1) * time);
+        r2 = rtNormalize(r2 + (c.row2b - r2) * time);
+        tr = tr + (c.transb - tr) * time;
+    }
+#if RT_LEVEL < 1
+    if (c.pano) return false;
+#endif
+    RtVec3 p = P - tr;
+    float x = rtDot(p, r0), y = rtDot(p, r1), z = rtDot(p, r2);
+    if (!c.ortho)
+    {
+        if (z > -1e-6f) return false;
+        x /= z; y /= z;
+    }
+    sx = c.cx + c.xscale * x; sy = c.cy + c.yscale * y;
+    return true;
+}
+
+// Velocity element: how far the point seen (hit h at P, or the background in
+// direction d) moves on the screen, in pixels per frame.
+RT_FUNC_CALL void rtVelocity(const RtScene& s, bool found, const RtHit& h, RtVec3 P, RtVec3 d, float& vx, float& vy)
+{
+    vx = vy = 0.0f;
+    RtVec3 Pw[2]; Pw[0] = Pw[1] = P;
+    if (!found) Pw[0] = Pw[1] = s.cam.trans + d * (1e8f * s.eps);
+    else if (h.inst >= 0 && (s.instances[h.inst].motion >= 0 || (s.instances[h.inst].deformed && s.deformTris)))
+    {
+        const RtInstance& I = s.instances[h.inst];
+        for (int k = 0; k < 2; k++)
+        {
+            RtTri tr = s.tris[h.tri];
+            if (I.deformed && s.deformTris) tr = rtLerpTri(tr, s.deformTris[h.tri + I.deformOff], (float)k);
+            const float *xo, *xw;
+            float bo[12], bw[12];
+            rtInstanceXform(s, h.inst, (float)k, xo, xw, bo, bw);
+            Pw[k] = rtXform(xo, tr.v0 + tr.e1 * h.u + tr.e2 * h.v);
+        }
+    }
+    float x0, y0, x1, y1;
+    if (!rtProject(s.cam, Pw[0], 0.0f, x0, y0) || !rtProject(s.cam, Pw[1], 1.0f, x1, y1)) return;
+    vx = (x1 - x0) * s.velScale; vy = (y1 - y0) * s.velScale;
+}
+
+// Outlines: is an edge within half the line's width of screen point (sx, sy),
+// where the camera ray found h (or nothing)? Compares it with eight points
+// around: another object, a jump in depth, a crease.
+// Returns 0 no line, 1 an outer line, 2 a crease.
+RT_FUNC_TRACE int rtInk(const RtScene& s, bool found, const RtHit& h, float sx, float sy, float time, float radius, float crease)
+{
+    RtVec3 P = rtV(0.0f, 0.0f, 0.0f), N = P, Ns = P;
+    int tag = -1, crossed = 0;
+    float dist = 0.0f;
+    for (int k = 0; k < 9; k++)
+    {
+        RtHit g = h;
+        bool f = found;
+        RtVec3 o, d;
+        if (k == 0) { rtCameraRay(s.cam, sx, sy, o, d, 0.5f, 0.5f, time); f = rtTrace(s, o, d, RT_INF, false, g, time); }
+        else
+        {
+            float a = 0.785398163f * k, r = radius;
+            rtCameraRay(s.cam, sx + r * cosf(a), sy + r * sinf(a), o, d, 0.5f, 0.5f, time);
+            f = rtTrace(s, o, d, RT_INF, false, g, time);
+        }
+        if (k > 0 && f != found) return 1;
+        if (!f) { found = false; continue; }
+        RtVec3 e1, e2, n0, n1, n2; int ob;
+        rtHitGeometry(s, g, e1, e2, n0, n1, n2, ob);
+        RtVec3 ng = rtNormalize(rtCross(e1, e2));
+        RtVec3 ns = rtNormalize(n0 * (1.0f - g.u - g.v) + n1 * g.u + n2 * g.v);
+        int t = RT_TAG(g.inst >= 0 ? s.instances[g.inst].tag : s.shade[g.tri].tag);
+        RtVec3 Q = o + d * g.t;
+        if (k == 0) { found = true; P = Q; N = ng; Ns = ns; tag = t; dist = g.t; continue; }
+        if (t != tag) return 1;
+        if (rtDot(Ns, ns) < crease) crossed = 2;
+        // A jump: neither point lies near the other's plane.
+        float px = (s.cam.ortho ? s.cam.pixelSpread : dist * s.cam.pixelSpread) * 2.0f * radius;
+        float jump = rtMinf(fabsf(rtDot(Q - P, N)), fabsf(rtDot(Q - P, ng)));
+        if (jump > 4.0f * px) return 1;
+    }
+    return crossed;
+}
+#endif
+
+#if RT_LEVEL < 1
+// Round corners: near an edge the normal turns towards that of the face beyond
+// it. Eight short rays along the surface find those faces, four just below it
+// (outer edges), four just above it (inner corners); what counts is the distance
+// to the face's plane, so the result has no noise.
+RT_FUNC_CALL RtVec3 rtRoundCorner(const RtScene& s, float radius, bool anyMtl, int mat, RtVec3 P, RtVec3 N, RtVec3 Ng, float turn, float time)
+{
+    RtVec3 T, B, sum = N, last = Ng;
+    rtBasis(Ng, T, B);
+    float in = rtMaxf(4.0f * s.eps, 0.01f * radius);
+    for (int side = 0; side < 2; side++)
+        for (int k = 0; k < 4; k++)
+        {
+            float a = 1.570796327f * (k + turn);
+            RtVec3 d = T * cosf(a) + B * sinf(a);
+            RtHit g;
+            if (!rtTrace(s, P + Ng * (side ? in : -in), d, 1.42f * radius, false, g, time)) continue;
+            if (!anyMtl && s.tris[g.tri].material != mat) continue;
+            RtVec3 e1, e2, n0, n1, n2; int ob;
+            rtHitGeometry(s, g, e1, e2, n0, n1, n2, ob);
+            RtVec3 n = rtNormalize(rtCross(e1, e2));
+            float c = rtDot(d, n);
+            if (side && c > 0.0f) { n = -n; c = -c; }         // (seen from outside: its near side)
+            if (!side && c < 0.0f) { n = -n; c = -c; }
+            if (rtDot(n, Ng) > 0.97f || rtDot(n, last) > 0.99f) continue;     // the same face, or met already
+            float away = g.t * fabsf(c) / radius;
+            if (away >= 1.0f) continue;
+            sum = sum + n * (1.0f - away);
+            last = n;
+        }
+    return rtNormalize(sum);
+}
+
+// Metal flakes: cells of a grid on the object, some of which hold a flake that is
+// tilted. true: N becomes the flake's normal.
+RT_FUNC_CALL bool rtFlake(const RtScene& s, const RtMatExtra& x, const RtSurface& sf, RtVec3& N)
+{
+    RtVec3 p = sf.object >= 0 ? rtXform(s.objects[sf.object].w2o, sf.P) : sf.P;
+    p = p * (1.0f / rtMaxf(x.flakeSize, 1e-6f));
+    int ix = (int)floorf(p.x), iy = (int)floorf(p.y), iz = (int)floorf(p.z);
+    unsigned int r = rtMixBits(rtLatticeHash(ix, iy, iz) + 0x51ed270bu);
+    if (rtRand(r) >= x.flakes) return false;
+    RtVec3 T, B;
+    rtBasis(N, T, B);
+    float a = 6.28318530718f * rtRand(r), k = x.flakeTilt * sqrtf(rtRand(r));
+    N = rtNormalize(N + T * (k * cosf(a)) + B * (k * sinf(a)));
+    return true;
+}
+
+// Thin film: how much light it reflects, per colour (two surfaces a few hundred
+// nanometres apart; each colour averaged over its part of the spectrum).
+RT_FUNC_CALL RtVec3 rtThinFilm(const RtScene& s, const RtMatExtra& x, const RtSurface& sf, float ndv)
+{
+    float nm = x.filmNm;
+    if (x.filmVary > 0.0f)
+    {
+        // Swirls, and thicker at the bottom, as on a real bubble.
+        RtVec3 q = sf.N * 2.2f;
+        float w = rtPerlin(q + rtV(3.1f, 7.7f, 1.3f) + sf.N * rtPerlin(q * 1.7f)) + 0.5f * rtPerlin(q * 3.1f);
+        nm *= rtMaxf(0.05f, 1.0f + x.filmVary * (0.7f * w - 0.6f * sf.N.z));
+    }
+    float n = x.filmIor, sinT2 = (1.0f - ndv * ndv) / (n * n), cosT = sqrtf(rtMaxf(0.0f, 1.0f - sinT2));
+    float rs = (ndv - n * cosT) / (ndv + n * cosT), rp = (n * ndv - cosT) / (n * ndv + cosT);
+    float R0 = 0.5f * (rs * rs + rp * rp);
+    float path = 4.0f * 3.14159265f * n * nm * cosT, out[3];
+    for (int c = 0; c < 3; c++)
+    {
+        float lam = c == 0 ? 610.0f : (c == 1 ? 545.0f : 455.0f), sum = 0.0f;
+        for (int k = -2; k <= 2; k++)
+        {
+            float si = sinf(0.5f * path / (lam + 14.0f * k)), v = 4.0f * R0 * si * si;
+            sum += v / ((1.0f - R0) * (1.0f - R0) + v);
+        }
+        out[c] = 0.2f * sum;
+    }
+    return rtV(out[0], out[1], out[2]);
+}
+
+// Hair: what a strand along T of colour c does with light from L, seen from V.
+// Realistic: three ways of the light (reflected on the outside, straight through,
+// reflected inside), as in the published real-time form of Marschner's model
+// (Karis 2016). Soft: Kajiya and Kay's shading. Returned per unit of diffuse light.
+RT_FUNC float rtHairG(float b, float t) { return expf(-0.5f * t * t / (b * b)) / (2.5066283f * b); }
+RT_FUNC RtVec3 rtHairPow(RtVec3 c, float e)
+{
+    return rtV(powf(rtMaxf(c.x, 1e-4f), e), powf(rtMaxf(c.y, 1e-4f), e), powf(rtMaxf(c.z, 1e-4f), e));
+}
+RT_FUNC_CALL RtVec3 rtHairShade(int type, RtVec3 T, RtVec3 L, RtVec3 V, RtVec3 c, float rough, RtVec3& shine)
+{
+    float sl = rtMaxf(-1.0f, rtMinf(1.0f, rtDot(T, L))), sv = rtMaxf(-1.0f, rtMinf(1.0f, rtDot(T, V)));
+    float cl = sqrtf(rtMaxf(0.0f, 1.0f - sl * sl)), cv = sqrtf(rtMaxf(0.0f, 1.0f - sv * sv));
+    RtVec3 dif = c * (0.65f * cl);
+    if (type == 1)
+    {
+        float e = 2.0f / rtMaxf(rough * rough * rough * rough, 1e-4f);
+        float d1 = rtMaxf(0.0f, cl * cv - sl * sv - 0.02f), d2 = rtMaxf(0.0f, cl * cv - sl * sv + 0.02f);
+        shine = rtV(1.0f, 1.0f, 1.0f) * (0.25f * powf(rtMinf(d1, 1.0f), rtMinf(e, 400.0f))) + c * (0.35f * powf(rtMinf(d2, 1.0f), rtMinf(0.25f * e, 100.0f)));
+        return dif;
+    }
+    RtVec3 lp = L - T * sl, vp = V - T * sv;
+    float cosPhi = rtDot(lp, vp) / sqrtf(rtDot(lp, lp) * rtDot(vp, vp) + 1e-6f);
+    float half = sqrtf(rtClamp01(0.5f + 0.5f * cosPhi));
+    float cosD = rtMaxf(cosf(0.5f * fabsf(asinf(sv) - asinf(sl))), 0.05f);
+    float nn = 1.19f / cosD + 0.36f * cosD, b = rtMaxf(rough * rough, 0.02f), t = sl + sv;
+    float vl = rtDot(V, L);
+    // R
+    float k = 1.0f - sqrtf(rtClamp01(0.5f + 0.5f * vl)), F = 0.0465f + 0.9535f * k * k * k * k * k;
+    float R = rtHairG(b * 1.41421356f * rtMaxf(half, 0.05f), t + 0.07f) * 0.25f * half * F;
+    // TT
+    float a = 1.0f / nn, h = half * (1.0f + a * (0.6f - 0.8f * cosPhi));
+    k = 1.0f - cosD * sqrtf(rtClamp01(1.0f - h * h)); F = 0.0465f + 0.9535f * k * k * k * k * k;
+    RtVec3 tt = rtHairPow(c, 0.5f * sqrtf(rtMaxf(0.0f, 1.0f - h * a * h * a)) / cosD)
+              * (rtHairG(0.5f * b, t - 0.035f) * (1.0f - F) * (1.0f - F) * expf(-3.65f * cosPhi - 3.98f));
+    // TRT
+    k = 1.0f - 0.5f * cosD; F = 0.0465f + 0.9535f * k * k * k * k * k;
+    RtVec3 trt = rtHairPow(c, 0.8f / cosD) * (rtHairG(2.0f * b, t - 0.14f) * (1.0f - F) * (1.0f - F) * F * expf(17.0f * cosPhi - 16.78f));
+    shine = (rtV(R, R, R) + tt + trt) * 3.14159265358979f;
+    return dif * 0.6f;
+}
+
+// Is this triangle a piece of a strand? T: along it, thin: its width. The middle
+// one of its edges runs along the strand (the longest is the diagonal of a piece,
+// the shortest goes across). The skin under the hair, with the same material, is not one.
+RT_FUNC bool rtStrand(const RtSurface& sf, RtVec3& T, float& thin)
+{
+    RtVec3 e3 = sf.e2 - sf.e1;
+    float a = rtLength(sf.e1), b = rtLength(sf.e2), c = rtLength(e3), mid = a;
+    T = sf.e1;
+    if ((a - b) * (a - c) > 0.0f)
+    {
+        if ((b - a) * (b - c) <= 0.0f) { T = sf.e2; mid = b; }
+        else { T = e3; mid = c; }
+    }
+    T = rtNormalize(T);
+    thin = rtMinf(a, rtMinf(b, c));
+    return thin < 0.35f * mid;
+}
+
+// Direct light on the materials that treat it in their own way: Ink 'n Paint, car
+// paint, rough diffuse, flakes, hair. kd: diffuse colour, N: the surface's
+// normal, Nf: the flake's (flake: there is one). Returns the light, highlights in spec.
+RT_FUNC_CALL RtVec3 rtExtraLight(const RtScene& s, const RtMatExtra& x, const RtSurface& sf, RtVec3 N, RtVec3 Nf, bool flake, RtVec3 Ng,
+                                 RtVec3 V, RtVec3 kd, float rough, bool hair, int tag, unsigned int& rng, float time,
+                                 RtVec3& spec, RtVec3* lg, RtVec3 lgW)
+{
+    RtVec3 col = rtV(0.0f, 0.0f, 0.0f), P = sf.P;
+    spec = col;
+    float ndv = rtMaxf(rtDot(N, V), 1e-4f), lit = 0.0f, inkSpec = 0.0f;
+    RtVec3 T = N;
+    float thin = 0.0f;
+    if (hair)
+    {
+        rtStrand(sf, T, thin);
+        thin *= 2.5f;
+    }
+    // Paint shows the edge of the shade sharply, and with it the flat pieces of a
+    // round mesh: shadow rays start above those (nothing on flat surfaces).
+    const bool ink = (x.flags & RT_X_INK) != 0;
+    float lift = 0.0f;
+    if (ink)
+    {
+        float c = rtMinf(rtDot(sf.N, Ng), 1.0f);
+        lift = 0.6f * rtMaxf(rtLength(sf.e1), rtLength(sf.e2)) * sqrtf(rtMaxf(0.0f, 1.0f - c * c));
+    }
+    // Many lights: some of them, each counting for more.
+    int n = s.numLights, step = 1, first = 0;
+    if (n > 32) { step = (n + 31) / 32; first = (int)(rtRand(rng) * step); }
+    for (int li = first; li < n; li += step)
+    {
+        const RtLight& L = s.lights[li];
+        if (rtExcluded(s, L, tag)) continue;
+        RtVec3 Ldir; float dist;
+        bool soft = L.shape != RT_SHAPE_POINT || L.minDist > 0.0f;
+        float att = rtLightSample(s, L, P, soft ? rtRand(rng) : 0.5f, soft ? rtRand(rng) : 0.5f, Ldir, dist, time) * step;
+        if (att <= 0.0f) continue;
+        float ndl = rtDot(N, Ldir);
+        if (!hair && (ndl <= 0.0f || (!ink && rtDot(Ng, Ldir) <= 0.0f))) continue;
+        float dark = 0.0f;
+        if (L.shadows)
+        {
+            // (Hair: from outside the strand, which would hide the light behind it.)
+            RtVec3 o = hair ? P + Ldir * rtMaxf(thin, 2.0f * s.eps) : P + Ng * (s.eps + lift);
+            float tmax = dist >= RT_INF ? RT_INF : dist - 2.0f * s.eps - thin;
+            if (tmax > 0.0f)
+            {
+                float vis = rtShadow(s, o, Ldir, tmax, time, rtShadowHow(L)), d = L.shDens * (1.0f - vis);
+                dark = att * d; att *= rtMaxf(0.0f, 1.0f - d);
+            }
+        }
+        if (L.atmos > 0.0f && s.numFogs > 0) att *= rtAtmosShadow(s, L, P, Ldir, dist);
+        if (s.cloudCover > 0.0f && L.type == RT_LIGHT_DIRECT && rtDot(Ldir, s.cloudSunDir) > 0.99f) att *= rtCloudShadow(s, P);
+        RtVec3 lc = L.color * att + L.shColor * dark;
+        if (L.projTex >= 0) lc = lc * rtProjector(s, L, P);
+        RtVec3 H = rtNormalize(Ldir + V), c = rtV(0.0f, 0.0f, 0.0f), sp = c;
+        float ndh = rtMaxf(rtDot(N, H), 0.0f);
+        if (hair)
+            c = rtHairShade(x.hair, T, Ldir, V, kd, rough, sp);
+        else if (x.flags & RT_X_INK)
+        {
+            lit += rtMax3(lc) * ndl;
+            if (!(L.flags & RT_LF_NOSPECULAR)) inkSpec = rtMaxf(inkSpec, powf(ndh, x.inkSpecExp));
+            continue;
+        }
+        else if (x.flags & RT_X_CAR)
+        {
+            // (Fitted to mental ray's: probes/mtl_refs.ms, "car".)
+            float w = powf(ndl, x.litBias);
+            c = (kd * (1.0f - w * w) + x.litCol * (w * powf(ndv, x.edgeBias))) * powf(ndl, x.diffBias);
+            sp = x.spec1Col * powf(ndh, x.spec1Exp) + x.spec2Col * powf(ndh, x.spec2Exp);
+        }
+        else
+        {
+            c = kd * ndl;
+            if (x.diffRough > 0.0f)
+            {
+                float s2 = x.diffRough * x.diffRough, A = 1.0f - 0.5f * s2 / (s2 + 0.33f), B = 0.45f * s2 / (s2 + 0.09f);
+                float q = rtDot(Ldir, V) - ndl * ndv;
+                c = c * (A + (q > 0.0f ? B * q / rtMaxf(ndl, ndv) : 0.0f));
+            }
+        }
+        if (flake)
+        {
+            float fl = rtDot(Nf, Ldir), fv = rtMaxf(rtDot(Nf, V), 1e-3f), fh = rtDot(Nf, H);
+            if (fl > 0.0f && fh > 0.0f)
+                sp = sp + x.flakeCol * (rtGgxD(fh, x.flakeAlpha * x.flakeAlpha) * rtGgxG(fv, fl, x.flakeAlpha) / (4.0f * fv) * 3.14159265358979f);
+        }
+        if (L.flags & RT_LF_NODIFFUSE) c = rtV(0.0f, 0.0f, 0.0f);
+        if (L.flags & RT_LF_NOSPECULAR) sp = rtV(0.0f, 0.0f, 0.0f);
+        c = lc * c; sp = lc * sp;
+        col = col + c; spec = spec + sp;
+        if (lg && L.group >= 0) lg[L.group] = lg[L.group] + lgW * (c + sp);
+    }
+    if (x.flags & RT_X_INK)
+    {
+        // Bands (measured: probes/mtl_refs.ms, "ink"): shade where no light
+        // arrives, the last one only facing the light.
+        float k = 0.0f;
+        const int bands = x.paintLevels;
+        if (bands < 2) k = 1.0f;
+        else if (lit > 0.004f) k = rtMinf(ceilf(lit * (bands - 1)), (float)(bands - 1)) / (float)(bands - 1);
+        RtVec3 shade = (x.flags & RT_X_SHADECOL) ? x.shadeCol : kd * x.shadeAmt;
+        col = shade * (1.0f - k) + kd * k;
+        if ((x.flags & RT_X_INKSPEC) && inkSpec > 0.5f) { spec = x.inkSpecCol - col; }
+    }
+    return col;
+}
+#endif
 
 // Pending ray in the shading loop (a stack replaces recursion, which
 // GPUs handle poorly).
@@ -3060,13 +4161,18 @@ struct RtRayTask
     signed char layers;  // transparency layers so far (max 65)
     signed char primary; // still the camera ray (counts towards alpha)
     signed char cat;     // render element (RT_AOV_*) of this path; -1 = not decided yet
+    RtVec3 sigma;       // absorption of the medium the ray travels in (0 = air)
+#if RT_LEVEL < 2
+    RtVec3 litInv;      // 1 / surface colour at the first hit, for the Lighting element
+#endif
+#if RT_LEVEL < 1
+    int    mtl;         // Blend and others: shade this material at the next hit (-1 = the surface's own)
     signed char chan;    // dispersion: the one colour (0 r, 1 g, 2 b) this path follows; -1 = all
     short  sample;       // sample number in the pixel (low-discrepancy sampling)
-    RtVec3 sigma;       // absorption of the medium the ray travels in (0 = air)
-    RtVec3 litInv;      // 1 / surface colour at the first hit, for the Lighting element
     float  sss;         // inside a subsurface object: 1 / mean free path (0 = not)
     RtVec3 sssAlbedo;   // ... and the scattering albedo there
     RtInside inside;    // nested glass and liquids
+#endif
 };
 
 #define RT_RAY_STACK 12
@@ -3093,6 +4199,41 @@ RT_FUNC_CALL void rtInsideCross(RtInside& in, int mat, bool entering)
         if (in.m[i] == 0) { in.m[i] = (short)(mat + 1); return; }
 }
 
+
+// The camera ray of sample number 'sample'.
+RT_FUNC void rtFirstTask(RtRayTask& t, RtVec3 o, RtVec3 d, int sample)
+{
+    t.o = o; t.d = d; t.weight = rtV(1.0f, 1.0f, 1.0f);
+    t.travelled = 0.0f; t.pdfDiffuse = 0.0f;
+    t.depth = 0; t.giDepth = 0; t.layers = 0; t.primary = 1; t.cat = -1;
+    t.sigma = rtV(0.0f, 0.0f, 0.0f);
+#if RT_LEVEL < 2
+    t.litInv = t.sigma;
+#endif
+#if RT_LEVEL < 1
+    t.mtl = -1; t.chan = -1; t.sss = 0.0f; t.sssAlbedo = t.sigma;
+    t.sample = (short)sample; rtInsideClear(t.inside);
+#endif
+}
+
+// A ray the path goes on as: from o along d with weight w, reached after
+// 'travelled', chosen with density pdf (as pdfDiffuse); the rest as before.
+RT_FUNC void rtNextTask(RtRayTask& t, const RtRayTask& task, RtVec3 o, RtVec3 d, RtVec3 w, float travelled,
+                        float pdf, int cat, RtVec3 litInv)
+{
+    t.o = o; t.d = d; t.weight = w;
+    t.travelled = travelled; t.pdfDiffuse = pdf;
+    t.depth = task.depth; t.giDepth = task.giDepth; t.layers = task.layers;
+    t.primary = 0; t.cat = (signed char)cat;
+    t.sigma = task.sigma;
+#if RT_LEVEL < 2
+    t.litInv = litInv;
+#endif
+#if RT_LEVEL < 1
+    t.mtl = -1; t.chan = task.chan; t.sss = 0.0f; t.sssAlbedo = rtV(0.0f, 0.0f, 0.0f);
+    t.sample = task.sample; t.inside = task.inside;
+#endif
+}
 
 // Standard fog: transmittance at camera depth z. Max blends the near and
 // far amounts linearly over the Environment Ranges; Exponential gives
@@ -3159,11 +4300,10 @@ RT_FUNC float rtFogLayerT(const RtFog& f, RtVec3 a, RtVec3 b)
     return T;
 }
 
-// Volume Fog density at world point p (0..1): inside the gizmos (softened
-// edges), then noise shifted by the uniformity. Our noise is spread and
-// offset per type so that its average density matches Scanline's measured
-// averages (uniformity 1: 0.97, 0: 0.135 regular / 0.15 fractal / 0.365
-// turbulence, -0.5: none); the pattern itself is not Max's.
+// Volume Fog density at world point p: inside the gizmos (softened edges), then
+// the noise n (0..1): 2 (n - k) / (1 - k) with k = (1 - uniformity) / 2, not
+// limited at the top (up to 2). Formula, noise size and noise strength per type
+// fitted to Scanline (probes/vfog_full.ms); the pattern itself is not Max's.
 RT_FUNC float rtVolFogDensity(const RtFog& f, RtVec3 p)
 {
     float edge = 1.0f;
@@ -3187,18 +4327,15 @@ RT_FUNC float rtVolFogDensity(const RtFog& f, RtVec3 p)
         if (best <= 0.0f) return 0.0f;
         edge = f.soften > 0.0f ? rtClamp01(best / f.soften) : 1.0f;
     }
-    // Twice the size: Max's fog varies across the frame as much as noise
-    // features twice as large as ours (measured).
     // Phase does not churn the noise in Scanline (measured); it only moves
     // the fog with the wind, in world units (f.wind = direction x strength
     // x phase).
-    RtVec3 q = (p + f.wind) * (0.5f / rtMaxf(f.size, 1e-6f));
-    float n = rtNoiseValue(q, f.noiseType, f.levels, 0.0f, f.low, f.high);
-    const float mean[3] = { 0.500f, 0.500f, 0.385f }, gain[3] = { 1.28f, 1.26f, 2.22f }, bias[3] = { 0.105f, 0.115f, 0.345f };
-    int t = f.noiseType < 0 ? 0 : (f.noiseType > 2 ? 2 : f.noiseType);
-    float m = mean[t];
-    if (f.invert) { n = 1.0f - n; m = 1.0f - m; }
-    return edge * rtClamp01(gain[t] * (n - m) + bias[t] + f.uniformity);
+    RtVec3 q = (p + f.wind) * (1.0f / rtMaxf(f.size, 1e-6f));
+    float n = rtNoiseValue(q, f.noiseType, f.levels, 0.0f, f.low, f.high, f.noiseType == 2 ? 1.36f : 0.67f);
+    if (f.invert) n = 1.0f - n;
+    float k = 0.5f * (1.0f - f.uniformity);
+    if (k >= 0.999f) return 0.0f;
+    return edge * rtMaxf(0.0f, 2.0f * (n - k) / (1.0f - k));
 }
 
 // Volume Fog transmittance along a -> b: Max steps through the segment and
@@ -3237,15 +4374,17 @@ RT_FUNC float rtVolFogT(const RtFog& f, RtVec3 a, RtVec3 b)
     }
     RtVec3 d = b - a;
     float len = rtLength(d);
-    float step = rtMaxf(f.step, 1e-3f);
-    int n = (int)(len / step);
-    if (n > f.maxSteps) n = f.maxSteps;
-    if (n <= 0) return 1.0f;
+    // The whole way counts, whatever the step (measured), up to Max Steps of them.
+    float step = rtMaxf(f.step, 1e-3f), way = rtMinf(len, step * (float)f.maxSteps);
+    if (way <= 0.0f) return 1.0f;
+    int n = (int)ceilf(way / step - 1e-3f);
+    if (n < 8) n = 8;                // (enough to meet the soft edges of a thin gizmo)
+    step = way / (float)n;
     RtVec3 dir = d * (1.0f / len);
     float amount = 0.0f;
-    for (int k = 1; k <= n; k++)
+    for (int k = 0; k < n; k++)
     {
-        amount += f.density * step * rtVolFogDensity(f, a + dir * (step * (float)k));
+        amount += f.density * step * rtVolFogDensity(f, a + dir * (step * ((float)k + 0.5f)));
         if (!f.expo && amount >= 1.0f) return 0.0f;
     }
     return f.expo ? expf(-amount) : rtMaxf(0.0f, 1.0f - amount);
@@ -3260,7 +4399,7 @@ RT_FUNC_CALL float rtAtmosShadow(const RtScene& s, const RtLight& L, RtVec3 P, R
 {
     float d = dist < RT_INF ? dist : 1e6f;
     float T = 1.0f;
-    for (int i = 0; i < s.numFogs && i < RT_MAX_FOGS; i++)
+    for (int i = 0; i < s.numFogs; i++)
         if (s.fogs[i].type == RT_FOG_VOLUME) T *= rtVolFogT(s.fogs[i], P, P + Ldir * d);
         else if (s.fogs[i].type == RT_FOG_FIRE) T *= 1.0f - rtMax3(rtFireGlow(s.fogs[i], P, Ldir, d, 0.5f));   // fire shades too (Scanline)
     return 1.0f - L.atmos * (1.0f - T);
@@ -3503,7 +4642,7 @@ RT_FUNC RtVec3 rtFireGlow(const RtFog& f, RtVec3 o, RtVec3 d, float len, float j
 RT_FUNC void rtFogSegment(const RtScene& s, const RtRayTask& task, RtVec3 b, bool miss,
                           RtVec3& result, RtVec3& weight, float sx, float sy)
 {
-    if (s.numFogs == 0 || task.giDepth > 0) return;
+    if (RT_LEVEL >= 2 || s.numFogs == 0 || task.giDepth > 0) return;
     RtVec3 fwd = rtNormalize(-s.cam.row2);
     float zA = rtDot(task.o - s.cam.trans, fwd);
     float zB = miss ? 1e30f : rtDot(b - s.cam.trans, fwd);
@@ -3584,7 +4723,7 @@ RT_FUNC unsigned int rtPhotonHash(int x, int y, int z, int table)
 RT_FUNC RtVec3 rtCausticLight(const RtScene& s, RtVec3 P, RtVec3 Ng)
 {
     RtVec3 E = rtV(0.0f, 0.0f, 0.0f);
-    if (s.numPhotons <= 0) return E;
+    if (RT_LEVEL >= 2 || s.numPhotons <= 0) return E;
     float r = s.photonRadius, r2 = r * r, inv = 1.0f / r;
     int cx = (int)floorf(P.x * inv), cy = (int)floorf(P.y * inv), cz = (int)floorf(P.z * inv);
     for (int dz = -1; dz <= 1; dz++)
@@ -3726,7 +4865,9 @@ RT_FUNC float rtCloudDensity(const RtScene& s, RtVec3 p, bool detail)
     if (v <= 0.0f) return 0.0f;
     if (detail)
     {
-        v -= 0.28f * fabsf(rtPerlin(q * 5.3f)) + 0.16f * fabsf(rtPerlin(q * 11.7f));
+        // (Not |noise|: its zero lines left smooth bright arcs on the rims.)
+        v -= 0.10f * (1.0f + rtPerlin(q * 5.3f)) + 0.08f * (1.0f + rtPerlin(q * 11.7f + rtV(3.1f, 8.7f, 5.3f)))
+           + 0.05f * (1.0f + rtPerlin(q * 24.1f));
         if (v <= 0.0f) return 0.0f;
     }
     return s.cloudDensity * rtMinf(v * 3.0f, 1.0f);
@@ -3742,8 +4883,8 @@ RT_FUNC_CALL RtVec3 rtClouds(const RtScene& s, RtVec3 o, RtVec3 d, unsigned int&
     through = 1.0f;
     RtVec3 L = rtV(0.0f, 0.0f, 0.0f);
     RtVec3 p0 = o * s.cloudMetres;
-    if (fabsf(d.z) < 0.012f) return L;
-    float ta = (s.cloudBase - p0.z) / d.z, tb = (s.cloudTop - p0.z) / d.z;
+    float dz = fabsf(d.z) < 1e-5f ? (d.z < 0.0f ? -1e-5f : 1e-5f) : d.z;
+    float ta = (s.cloudBase - p0.z) / dz, tb = (s.cloudTop - p0.z) / dz;
     float t0 = rtMaxf(rtMinf(ta, tb), 0.0f), t1 = rtMaxf(ta, tb);
     if (t1 <= t0) return L;
     float fade = expf(-t0 / 25000.0f);                 // far clouds melt into the horizon
@@ -3787,12 +4928,201 @@ RT_FUNC_CALL RtVec3 rtClouds(const RtScene& s, RtVec3 o, RtVec3 d, unsigned int&
     return L * fade;
 }
 
+#if RT_LEVEL < 1
+// How much sunlight the clouds let through to P (for surfaces and smoke
+// below them): even under a thick cloud some light arrives, scattered.
+RT_FUNC_CALL float rtCloudShadow(const RtScene& s, RtVec3 P)
+{
+    RtVec3 p = P * s.cloudMetres, d = s.cloudSunDir;
+    if (d.z < 0.03f || p.z >= s.cloudTop) return 1.0f;
+    const int kSteps = 8;
+    float t0 = rtMaxf((s.cloudBase - p.z) / d.z, 0.0f), t1 = (s.cloudTop - p.z) / d.z;
+    float dt = (t1 - t0) / kSteps, tau = 0.0f;
+    for (int i = 0; i < kSteps; i++) tau += rtCloudDensity(s, p + d * (t0 + (i + 0.5f) * dt), false) * dt;
+    return 0.12f + 0.88f * expf(-0.5f * tau);
+}
+
+//---------------------------------------------------------------------
+// Voxel volumes (smoke, fire)
+//---------------------------------------------------------------------
+// The ray in a volume's voxel coordinates (g + q t) and the part of it
+// inside the box, up to tmax.
+RT_FUNC bool rtVolumeClip(const RtVolume& v, RtVec3 o, RtVec3 d, float tmax, RtVec3& g, RtVec3& q, float& t0, float& t1)
+{
+    g = rtXform(v.w2g, o); q = rtXformDir(v.w2g, d);
+    float tn;
+    RtVec3 inv = rtV(rtSafeInv(q.x), rtSafeInv(q.y), rtSafeInv(q.z));
+    float ax = -g.x * inv.x, bx = ((float)v.nx - g.x) * inv.x;
+    float ay = -g.y * inv.y, by = ((float)v.ny - g.y) * inv.y;
+    float az = -g.z * inv.z, bz = ((float)v.nz - g.z) * inv.z;
+    tn = rtMaxf(rtMaxf(rtMinf(ax, bx), rtMinf(ay, by)), rtMinf(az, bz));
+    t1 = rtMinf(rtMinf(rtMaxf(ax, bx), rtMaxf(ay, by)), rtMinf(rtMaxf(az, bz), tmax));
+    t0 = rtMaxf(tn, 0.0f);
+    return t1 > t0;
+}
+
+// At p (voxel coordinates): the largest density and heat (0..255) of its
+// block, and in te how far (in t) the ray along q stays in the block.
+RT_FUNC void rtVolumeBlock(const RtScene& s, const RtVolume& v, RtVec3 p, RtVec3 q, float& D, float& H, float& te)
+{
+    float cx = p.x * 0.125f, cy = p.y * 0.125f, cz = p.z * 0.125f;
+    int i = (int)floorf(cx), j = (int)floorf(cy), k = (int)floorf(cz);
+    i = i < 0 ? 0 : (i >= v.bx ? v.bx - 1 : i);
+    j = j < 0 ? 0 : (j >= v.by ? v.by - 1 : j);
+    k = k < 0 ? 0 : (k >= v.bz ? v.bz - 1 : k);
+    const unsigned char* b = s.volData + v.blockOffset + ((size_t)(k * v.by + j) * v.bx + i) * 2;
+    D = (float)b[0]; H = (float)b[1];
+    te = RT_INF;
+    if (fabsf(q.x) > 1e-12f) te = rtMinf(te, ((float)(q.x > 0.0f ? i + 1 : i) * 8.0f - p.x) / q.x);
+    if (fabsf(q.y) > 1e-12f) te = rtMinf(te, ((float)(q.y > 0.0f ? j + 1 : j) * 8.0f - p.y) / q.y);
+    if (fabsf(q.z) > 1e-12f) te = rtMinf(te, ((float)(q.z > 0.0f ? k + 1 : k) * 8.0f - p.z) / q.z);
+    te = rtMaxf(te, 0.0f);
+}
+
+// Density and heat (0..255) at p: one of the eight voxels around it, picked
+// at random by its trilinear weight (same average as blending all eight).
+RT_FUNC void rtVolumeTap(const RtScene& s, const RtVolume& v, RtVec3 p, unsigned int& rng, float& D, float& H)
+{
+    int i = (int)floorf(p.x - 0.5f + rtRand(rng));
+    int j = (int)floorf(p.y - 0.5f + rtRand(rng));
+    int k = (int)floorf(p.z - 0.5f + rtRand(rng));
+    D = H = 0.0f;
+    if (i < 0 || j < 0 || k < 0 || i >= v.nx || j >= v.ny || k >= v.nz) return;
+    const unsigned char* c = s.volData + v.dataOffset + (((size_t)k * v.ny + j) * v.nx + i) * 2;
+    D = (float)c[0]; H = (float)c[1];
+}
+
+// Colour of fire at a temperature (Kelvin), linear RGB, red = 1 (fit).
+RT_FUNC RtVec3 rtFireColor(float K)
+{
+    float t = rtMaxf(K, 800.0f) * 0.01f;
+    float g = rtClamp01(0.390081579f * logf(t) - 0.631841444f);
+    float b = t > 19.0f ? rtClamp01(0.543206789f * logf(t - 10.0f) - 1.19625409f) : 0.0f;
+    return rtV(1.0f, powf(g, 2.2f), powf(b, 2.2f));
+}
+
+// Goes along a ray through the smoke (up to tmax): true where it is
+// scattered (t, in volume vol), else it gets through. glow: the light of
+// fire on the way. Delta tracking: steps sized by each block's largest
+// density, unbiased. (Where volumes overlap, fire behind another one's smoke
+// can count slightly too much.)
+RT_FUNC_CALL bool rtVolumeWalk(const RtScene& s, RtVec3 o, RtVec3 d, float tmax, unsigned int& rng,
+                               RtVec3& glow, float& tHit, int& vol)
+{
+    vol = -1;
+    glow = rtV(0.0f, 0.0f, 0.0f);
+    for (int k = 0; k < s.numVolumes; k++)
+    {
+        const RtVolume& v = s.volumes[k];
+        RtVec3 g, q; float t, t1;
+        if (!rtVolumeClip(v, o, d, tmax, g, q, t, t1)) continue;
+        const float nudge = 0.002f / rtMaxf(rtMaxf(fabsf(q.x), fabsf(q.y)), rtMaxf(fabsf(q.z), 1e-12f));
+        const float sig = v.sigma * (1.0f / 255.0f);
+        for (int guard = 0; guard < 8192 && t < t1; guard++)
+        {
+            float D, H, te;
+            rtVolumeBlock(s, v, g + q * t, q, D, H, te);
+            float mu = sig * D;
+            bool fire = v.fire > 0.0f && H > 0.0f;
+            if (fire) mu = rtMaxf(mu, v.fireRate);
+            if (mu <= 0.0f) { t += te + nudge; continue; }
+            float step = -logf(1.0f - rtRand(rng) * 0.999999f) / mu;
+            if (step >= te) { t += te + nudge; continue; }
+            t += step;
+            if (t >= t1) break;
+            rtVolumeTap(s, v, g + q * t, rng, D, H);
+            if (fire && H > 0.0f)
+            {
+                float h = H * (1.0f / 255.0f);
+                glow = glow + rtFireColor(v.fireLow + (v.fireHigh - v.fireLow) * h) * (v.fire * h / mu);
+            }
+            if (rtRand(rng) * mu < sig * D) { tHit = tmax = t; vol = k; break; }
+        }
+    }
+    return vol >= 0;
+}
+
+// Light a shadow ray keeps through the smoke (ratio tracking, unbiased).
+RT_FUNC_CALL float rtVolumeT(const RtScene& s, RtVec3 P, RtVec3 dir, float maxDist)
+{
+    float T = 1.0f;
+    unsigned int rng = rtHash(rtFloatBits(P.x) ^ rtHash(rtFloatBits(P.y) ^ rtHash(rtFloatBits(P.z) ^ rtHash(rtFloatBits(dir.x) + 77u))));
+    for (int k = 0; k < s.numVolumes; k++)
+    {
+        const RtVolume& v = s.volumes[k];
+        RtVec3 g, q; float t, t1;
+        if (v.sigma <= 0.0f || !rtVolumeClip(v, P, dir, maxDist, g, q, t, t1)) continue;
+        const float nudge = 0.002f / rtMaxf(rtMaxf(fabsf(q.x), fabsf(q.y)), rtMaxf(fabsf(q.z), 1e-12f));
+        const float sig = v.sigma * (1.0f / 255.0f);
+        for (int guard = 0; guard < 8192 && t < t1; guard++)
+        {
+            float D, H, te;
+            rtVolumeBlock(s, v, g + q * t, q, D, H, te);
+            float mu = sig * D;
+            if (mu <= 0.0f) { t += te + nudge; continue; }
+            float step = -logf(1.0f - rtRand(rng) * 0.999999f) / mu;
+            if (step >= te) { t += te + nudge; continue; }
+            t += step;
+            if (t >= t1) break;
+            float m = D;
+            rtVolumeTap(s, v, g + q * t, rng, D, H);
+            T *= 1.0f - rtMinf(1.0f, D / m);
+            if (T < 0.01f)
+            {
+                // Russian roulette: stop, or go on ten times stronger.
+                if (rtRand(rng) >= 0.1f) return 0.0f;
+                T *= 10.0f;
+            }
+        }
+    }
+    return T;
+}
+#endif
+
+// A ray that leaves the scene: background, sky, sun disc, clouds. alphaK: how much
+// of it counts as background in the alpha channel.
+RT_FUNC void rtShadeMiss(const RtScene& s, RtRayTask& task, float sx, float sy, unsigned int& rng, RtVec3& result,
+                         float& escaped, RtVec3* aov, RtVec3 taskLit, bool inFog, bool skySampling, float alphaK)
+{
+    // Inside an absorbing medium with nothing behind: endlessly deep.
+    if (inFog) return;
+    float covered = (task.weight.x + task.weight.y + task.weight.z) * (1.0f / 3.0f);
+    rtFogSegment(s, task, task.o, true, result, task.weight, sx, sy);
+    RtVec3 bg;
+    if (task.pdfDiffuse > 0.0f)
+    {
+        // Diffuse bounce reached the sky.
+        float w = skySampling ? rtMis(task.pdfDiffuse, rtSkyPdf(s, task.d)) : 1.0f;
+        bg = task.weight * rtSkyRadiance(s, task.d) * w;
+    }
+    else
+    {
+        bg = task.weight * rtBackground(s, task.d, sx, sy);
+        // Camera rays and perfect mirrors/refraction (no light sampling to
+        // count the sun twice); glossy surfaces get it from the light.
+        if ((task.primary || task.pdfDiffuse == 0.0f) && s.sunDiscCos > 0.0f && rtDot(task.d, s.sunDiscDir) > s.sunDiscCos)
+            bg = bg + task.weight * s.sunDisc;
+#if RT_LEVEL < 1
+        if (s.cloudCover > 0.0f)
+        {
+            float ct;
+            RtVec3 cl = rtClouds(s, task.o, task.d, rng, ct);
+            bg = bg * ct + task.weight * cl;
+        }
+#endif
+    }
+    result = result + bg;
+    rtAovAdd(aov, task.cat >= 0 ? task.cat : RT_AOV_BACKGROUND, bg, taskLit);
+    if (RT_L2(aov && task.cat < 0 && s.aoDist > 0.0f)) aov[RT_AOV_AO] = aov[RT_AOV_AO] + task.weight;
+    if (task.primary) escaped += covered * alphaK;
+}
+
 // Shades one ray: its hit h (found = false: it hit nothing), adding the
 // light it brings to result (and aov), the background seen through the
 // camera ray to escaped, and the rays it goes on as to sink (Room / Push).
 // rng: the random sequence of the sample.
 template <class Sink>
-RT_FUNC void rtShadeTask(const RtScene& s, RtRayTask task, bool found, const RtHit& h, float sx, float sy,
+RT_FUNC void rtShadeTask(const RtScene& s, RtRayTask task, bool found, const RtHit& hit, float sx, float sy,
                          float time, unsigned int& rng, RtVec3& result, float& escaped, RtVec3* aov,
                          Sink& sink)
 {
@@ -3800,88 +5130,127 @@ RT_FUNC void rtShadeTask(const RtScene& s, RtRayTask task, bool found, const RtH
     bool skySampling = s.giEnabled && s.envCdfW > 0;
 
     bool inFog = task.sigma.x > 0.0f || task.sigma.y > 0.0f || task.sigma.z > 0.0f;
-    int giLimit = s.giMaxBounces > s.giBounces ? s.giMaxBounces : s.giBounces;
+    int giLimit = RT_L1(s.giMaxBounces > s.giBounces) ? s.giMaxBounces : s.giBounces;
+#if RT_LEVEL < 2
+    const RtVec3 taskLit = task.litInv;
+#else
+    const RtVec3 taskLit = rtV(0.0f, 0.0f, 0.0f);
+#endif
 
+#if RT_LEVEL < 1
+    const bool inSss = task.sss > 0.0f;
+    // The light mixer's images (or none).
+    RtVec3* lg = aov && s.numAov > RT_AOV_GROUPS ? aov + RT_AOV_GROUPS : 0;
+    // Beyond the camera's far Clipping Plane there is nothing.
+    if (found && task.primary && s.cam.clipFar > 0.0f && !s.cam.pano
+        && -rtDot(task.o + task.d * hit.t - s.cam.trans, s.cam.row2) > s.cam.clipFar) found = false;
+#else
+    const bool inSss = false;
+    RtVec3* const lg = 0;
+    const RtHit& h = hit;
+#endif
+
+#if RT_LEVEL < 1
     // Subsurface random walk: scatter inside the object until the walk
-    // reaches its surface again.
-    if (task.sss > 0.0f)
+    // reaches its surface again. In a loop of its own: each step is a ray no
+    // longer than the step, instead of one through the scene and back to here.
+    RtHit h = hit;
+    if (inSss)
     {
         if (!found) return;
         float dist = -logf(1.0f - rtRand(rng) * 0.999999f) / task.sss;
         if (dist < h.t)
         {
-            if (task.layers >= 64 || !sink.Room()) return;
-            RtRayTask& t = sink.Push();
-            t = task;
-            t.o = task.o + task.d * dist;
-            float c = 1.0f - 2.0f * rtRand(rng), sn = sqrtf(rtMaxf(0.0f, 1.0f - c * c)), ph = 6.28318530718f * rtRand(rng);
-            t.d = rtV(sn * cosf(ph), sn * sinf(ph), c);
-            t.weight = task.weight * task.sssAlbedo;
-            t.travelled = task.travelled + dist;
-            t.layers = task.layers + 1;
-            return;
+            int k = task.layers;
+            for (; k < 64; k++)
+            {
+                task.o = task.o + task.d * dist;
+                float c = 1.0f - 2.0f * rtRand(rng), sn = sqrtf(rtMaxf(0.0f, 1.0f - c * c)), ph = 6.28318530718f * rtRand(rng);
+                task.d = rtV(sn * cosf(ph), sn * sinf(ph), c);
+                task.weight = task.weight * task.sssAlbedo;
+                task.travelled += dist;
+                dist = -logf(1.0f - rtRand(rng) * 0.999999f) / task.sss;
+                if (rtTrace(s, task.o, task.d, dist, false, h, time)) break;
+            }
+            if (k >= 64) return;
+            task.layers = (signed char)(k + 1);
         }
     }
 
-    // Scattering medium (haze, sun shafts): free-flight sampling; at a
-    // scattering point, light from each light (phase-weighted, shadowed)
-    // and the path goes on in a direction from the phase function.
-    if (s.mediumDensity > 0.0f && s.giEnabled && task.sss <= 0.0f && !inFog && task.giDepth < giLimit)
+    // Smoke and haze: how far the ray gets before it is scattered (free-flight
+    // sampling). At that point light from the lights arrives, weighted by the phase
+    // function and shadowed, and the path goes on in a direction from it.
+    if (!inSss && (s.numVolumes > 0 || (s.mediumDensity > 0.0f && s.giEnabled && !inFog && task.giDepth < giLimit)))
     {
-        float tmax = found ? h.t : s.mediumMaxDist;
         bool lds = s.sampler && task.sample >= 0;
         unsigned int ldsSeed = 0u;
         int ldsPair = (task.depth + task.giDepth) * 16 + 8;
-        float u0 = rtRand(rng), u1;
-        if (lds)
+        float dist = RT_INF;
+        int vol = -1;
+        if (s.mediumDensity > 0.0f && s.giEnabled && !inFog && task.giDepth < giLimit)
         {
-            ldsSeed = rtPixelSeed(s, sx, sy);
-            rtLds2(ldsSeed, task.sample, ldsPair, u0, u1);
+            float u0 = rtRand(rng), u1;
+            if (lds)
+            {
+                ldsSeed = rtPixelSeed(s, sx, sy);
+                rtLds2(ldsSeed, task.sample, ldsPair, u0, u1);
+            }
+            dist = -logf(1.0f - u0 * 0.999999f) / s.mediumDensity;
+            if (dist >= (found ? h.t : s.mediumMaxDist)) dist = RT_INF;
         }
-        float dist = -logf(1.0f - u0 * 0.999999f) / s.mediumDensity;
-        if (dist < tmax)
+        if (s.numVolumes > 0)
+        {
+            RtVec3 glow; float tv;
+            if (rtVolumeWalk(s, task.o, task.d, rtMinf(dist, found ? h.t : RT_INF), rng, glow, tv, vol)) dist = tv;
+            // (Fire that is also a light: diffuse bounces got it from the light.)
+            if (rtMax3(glow) > 0.0f && !(s.fireLit && task.pdfDiffuse > 0.0f))
+            {
+                RtVec3 c = task.weight * glow;
+                result = result + c;
+                rtAovAdd(aov, task.cat >= 0 ? task.cat : RT_AOV_EMIT, c, taskLit);
+            }
+        }
+        if (dist < RT_INF)
         {
             const float kPi = 3.14159265358979f;
             RtVec3 X = task.o + task.d * dist;
-            RtVec3 w = task.weight * s.mediumAlbedo;
-            RtVec3 Ls = rtV(0.0f, 0.0f, 0.0f);
-            for (int li = 0; li < s.numLights; li++)
-            {
-                const RtLight& L = s.lights[li];
-                RtVec3 Ld; float ld;
-                float att = rtLightSample(s, L, X, rtRand(rng), rtRand(rng), Ld, ld);
-                if (att <= 0.0f) continue;
-                if (L.shadows)
-                {
-                    float tm = (ld >= RT_INF) ? RT_INF : ld - 2.0f * s.eps;
-                    if (tm > 0.0f) att *= rtShadow(s, X, Ld, tm, time, true);
-                    if (att <= 0.0f) continue;
-                }
-                Ls = Ls + L.color * (att * rtHgPhase(rtDot(task.d, Ld), s.mediumG));
-            }
-            RtVec3 c = w * Ls * kPi;    // Max lights: white diffuse under colour C gives C
+            RtVec3 w = task.weight * (vol >= 0 ? s.volumes[vol].albedo : s.mediumAlbedo);
+            float g = vol >= 0 ? s.volumes[vol].g : s.mediumG;
+            RtVec3 c = w * rtScatterLight(s, X, task.d, g, rng, time, lg, w * kPi) * kPi;    // Max lights: white diffuse under colour C gives C
             result = result + c;
             int cat = task.cat >= 0 ? task.cat : RT_AOV_DIFFUSE;
-            rtAovAdd(aov, cat, c, task.litInv);
-            if (rtMax3(w) > 0.004f && sink.Room())
+            rtAovAdd(aov, cat, c, taskLit);
+            if (!s.giEnabled || rtMax3(w) <= 0.004f || !sink.Room()) return;
+            if (vol >= 0)
             {
-                RtRayTask& t = sink.Push();
-                t = task;
-                t.o = X;
-                if (lds)
-                {
-                    float u2, u3;
-                    rtLds2(ldsSeed, task.sample, ldsPair + 1, u2, u3);
-                    t.d = rtHgSample(task.d, s.mediumG, u2, u3);
-                }
-                else t.d = rtHgSample(task.d, s.mediumG, rtRand(rng), rtRand(rng));
-                t.weight = w;
-                t.travelled = task.travelled + dist;
-                t.pdfDiffuse = 1e6f;      // counts lights and sky fully (not sampled here)
-                t.giDepth = task.giDepth + 1;
-                t.primary = 0;
-                t.cat = (signed char)cat;
+                // Smoke scatters many times: go on with a chance equal to its
+                // brightness instead of counting GI bounces.
+                float pc = rtMinf(0.98f, rtMax3(s.volumes[vol].albedo));
+                if (task.layers >= 100 || rtRand(rng) >= pc) return;
+                w = w * (1.0f / pc);
             }
+            RtRayTask& t = sink.Push();
+            t = task;
+            t.o = X;
+            if (lds && vol < 0)
+            {
+                float u2, u3;
+                rtLds2(ldsSeed, task.sample, ldsPair + 1, u2, u3);
+                t.d = rtHgSample(task.d, g, u2, u3);
+            }
+            else t.d = rtHgSample(task.d, g, rtRand(rng), rtRand(rng));
+            t.weight = w;
+            t.travelled = task.travelled + dist;
+            t.pdfDiffuse = 1e6f;      // counts lights and sky fully (not sampled here)
+            if (vol >= 0)
+            {
+                t.layers = task.layers + 1;
+                if (t.giDepth == 0) t.giDepth = 1;
+                t.sample = -1;        // plain random numbers from here on
+            }
+            else t.giDepth = task.giDepth + 1;
+            t.primary = 0;
+            t.cat = (signed char)cat;
             return;
         }
     }
@@ -3894,41 +5263,47 @@ RT_FUNC void rtShadeTask(const RtScene& s, RtRayTask task, bool found, const RtH
         RtVec3 sky = s.envCdfW > 0 ? rtSkyRadiance(s, hz) : rtBackground(s, task.d, sx, sy);
         RtVec3 c = task.weight * sky * f;
         result = result + c;
-        rtAovAdd(aov, RT_AOV_BACKGROUND, c, task.litInv);
+        rtAovAdd(aov, RT_AOV_BACKGROUND, c, taskLit);
         task.weight = task.weight * (1.0f - f);
     }
+#endif
 
+#if RT_LEVEL < 1
+    // Outlines and the Velocity element, at what the camera ray sees first.
+    if (task.primary && task.layers == 0 && task.mtl < 0)
+    {
+        const RtMatExtra* xk = 0;
+        if ((s.extra & RT_EXTRA_INK) && found && s.materials[s.tris[h.tri].material].extra)
+        {
+            xk = &s.matExtra[s.materials[s.tris[h.tri].material].extra - 1];
+            if (!(xk->flags & RT_X_INKLINES)) xk = 0;
+        }
+        // (Measured: outer lines half the set width, inside the object; inner ones
+        // half the width too, but both sides together.)
+        int own = xk ? rtInk(s, found, h, sx, sy, time, 0.5f * xk->inkWidth, 0.94f) : 0;
+        if (own == 2) own = rtInk(s, found, h, sx, sy, time, 0.25f * xk->inkWidth, 0.94f);
+        if (own || (s.inkWidth > 0.0f && rtInk(s, found, h, sx, sy, time, 0.5f * s.inkWidth, s.inkCos)))
+        {
+            RtVec3 c = task.weight * (own ? xk->inkCol : s.inkColor);
+            result = result + c;
+            rtAovAdd(aov, RT_AOV_EMIT, c, taskLit);
+            return;
+        }
+        if (aov && (s.extra & RT_EXTRA_VELOCITY))
+        {
+            float vx, vy;
+            rtVelocity(s, found, h, task.o + task.d * (found ? h.t : 0.0f), task.d, vx, vy);
+            aov[RT_AOV_EXTRA].y += vx; aov[RT_AOV_EXTRA].z += vy;
+        }
+    }
+    const bool matte = found && (s.materials[task.mtl >= 0 ? task.mtl : s.tris[h.tri].material].flags & RT_MF_MATTE) != 0;
+    if (matte && !task.primary) found = false;      // reflections and bounce light see the background there
+#else
+    const bool matte = false;
+#endif
     if (!found)
     {
-        // Inside an absorbing medium with nothing behind: endlessly deep.
-        if (inFog) return;
-        float covered = (task.weight.x + task.weight.y + task.weight.z) * (1.0f / 3.0f);
-        rtFogSegment(s, task, task.o, true, result, task.weight, sx, sy);
-        RtVec3 bg;
-        if (task.pdfDiffuse > 0.0f)
-        {
-            // Diffuse bounce reached the sky.
-            float w = skySampling ? rtMis(task.pdfDiffuse, rtSkyPdf(s, task.d)) : 1.0f;
-            bg = task.weight * rtSkyRadiance(s, task.d) * w;
-        }
-        else
-        {
-            bg = task.weight * rtBackground(s, task.d, sx, sy);
-            // Camera rays and perfect mirrors/refraction (no light sampling to
-            // count the sun twice); glossy surfaces get it from the light.
-            if ((task.primary || task.pdfDiffuse == 0.0f) && s.sunDiscCos > 0.0f && rtDot(task.d, s.sunDiscDir) > s.sunDiscCos)
-                bg = bg + task.weight * s.sunDisc;
-            if (s.cloudCover > 0.0f)
-            {
-                float ct;
-                RtVec3 cl = rtClouds(s, task.o, task.d, rng, ct);
-                bg = bg * ct + task.weight * cl;
-            }
-        }
-        result = result + bg;
-        rtAovAdd(aov, task.cat >= 0 ? task.cat : RT_AOV_BACKGROUND, bg, task.litInv);
-        if (aov && task.cat < 0 && s.aoDist > 0.0f) aov[RT_AOV_AO] = aov[RT_AOV_AO] + task.weight;
-        if (task.primary) escaped += covered;
+        rtShadeMiss(s, task, sx, sy, rng, result, escaped, aov, taskLit, inFog, skySampling, 1.0f);
         return;
     }
 
@@ -3939,7 +5314,7 @@ RT_FUNC void rtShadeTask(const RtScene& s, RtRayTask task, bool found, const RtH
                                         expf(-task.sigma.z * h.t));
         if (rtMax3(task.weight) < 1e-4f) return;
     }
-    rtFogSegment(s, task, task.o + task.d * h.t, false, result, task.weight, sx, sy);
+    if (!matte) rtFogSegment(s, task, task.o + task.d * h.t, false, result, task.weight, sx, sy);
 
     const RtTri& tr = s.tris[h.tri];
     RtVec3 ge1, ge2, gn0, gn1, gn2;
@@ -3962,13 +5337,74 @@ RT_FUNC void rtShadeTask(const RtScene& s, RtRayTask task, bool found, const RtH
     sf.P = P;
     sf.N = N;
     sf.V = -task.d;
-    const RtMaterial& m = s.materials[tr.material];
+    int mi = tr.material;
+#if RT_LEVEL < 1
+    const int tag = RT_TAG(h.inst >= 0 ? s.instances[h.inst].tag : s.shade[h.tri].tag);
+    if (matte)
+    {
+        // Matte/Shadow: the background, darkened by the shadows that fall here.
+        const RtMaterial& mm = s.materials[task.mtl >= 0 ? task.mtl : mi];
+        float k = 1.0f; RtVec3 sc = rtV(0.0f, 0.0f, 0.0f);
+        if (mm.flags & RT_MF_MATTESHADOW)
+        {
+            k = rtShadowRatio(s, P, N, Ng, tag, rng, time, sc);
+            k = mm.matteBright + (1.0f - mm.matteBright) * k;
+        }
+        if (aov && (s.extra & RT_EXTRA_SHADOW)) aov[RT_AOV_EXTRA].x += 1.0f - k;
+        if (rtMax3(mm.diffuse) > 0.0f) sc = mm.diffuse * (1.0f - k);
+        RtVec3 c = task.weight * sc;
+        result = result + c;
+        rtAovAdd(aov, RT_AOV_BACKGROUND, c, taskLit);
+        const RtVec3 w0 = task.weight;
+        float esc = 0.0f;
+        task.weight = w0 * k;
+        rtShadeMiss(s, task, sx, sy, rng, result, esc, aov, taskLit, inFog, skySampling, 1.0f);
+        if (!(mm.flags & RT_MF_OPAQUEALPHA))
+            escaped += (w0.x + w0.y + w0.z) * (1.0f / 3.0f) * ((mm.flags & RT_MF_MATTEALPHA) ? k : 1.0f);
+        return;
+    }
+    // Blend, Top/Bottom and others: which of the two materials this ray sees.
+    // With GI one is picked at random; without, both are followed (the second
+    // by coming back to this point), so the picture has no noise.
+    if (task.mtl >= 0) mi = task.mtl;
+    int behindMtl = -1; float behindAmt = 0.0f;
+    for (int g = 0; g < 4 && s.materials[mi].mixKind; g++)
+    {
+        const RtMaterial& mx = s.materials[mi];
+        const bool add = mx.mixKind == RT_MIX_ADD;
+        float k = rtMixAmount(s, mx, sf, entering);
+        if (mx.mixKind == RT_MIX_DOUBLE && mx.mixAmt > 0.0f) { behindMtl = entering ? mx.mixB : mx.mixA; behindAmt = rtClamp01(mx.mixAmt); }
+        if (k < 0.002f) { mi = mx.mixA; continue; }
+        if (k > 0.998f && !add) { mi = mx.mixB; continue; }
+        if (s.giEnabled || !sink.Room() || task.layers >= 60)
+        {
+            float pb = add ? k / (1.0f + k) : k;
+            if (add) task.weight = task.weight * (1.0f + k);
+            mi = rtRand(rng) < pb ? mx.mixB : mx.mixA;
+        }
+        else
+        {
+            float back = rtMinf(4.0f * s.eps, 0.5f * h.t);
+            RtRayTask& t = sink.Push();
+            t = task;
+            t.o = P - task.d * back;
+            t.travelled = travelled - back;
+            t.weight = task.weight * k;
+            t.mtl = mx.mixB;
+            if (!add) task.weight = task.weight * (1.0f - k);
+            mi = mx.mixA;
+        }
+    }
+#endif
+    const RtMaterial& m = s.materials[mi];
     // Nested glass and liquids: 'outer' is what surrounds this object here.
     // Inside something of higher priority this surface isn't really there.
+    float outerIor = 1.0f;
+#if RT_LEVEL < 1
     int outer = -1;
     if (m.priority > 0)
     {
-        outer = rtInsideTop(s, task.inside, tr.material);
+        outer = rtInsideTop(s, task.inside, mi);
         if (outer >= 0 && s.materials[outer].priority > m.priority && task.sss <= 0.0f)
         {
             if (task.layers < 64 && sink.Room())
@@ -3978,19 +5414,33 @@ RT_FUNC void rtShadeTask(const RtScene& s, RtRayTask task, bool found, const RtH
                 t.o = P - Ng * s.eps;
                 t.travelled = travelled;
                 t.layers = task.layers + 1;
-                rtInsideCross(t.inside, tr.material, entering);
+                rtInsideCross(t.inside, mi, entering);
             }
             return;
         }
     }
-    float outerIor = outer >= 0 ? rtMaxf(s.materials[outer].ior, 1e-3f) : 1.0f;
+    if (outer >= 0) outerIor = rtMaxf(s.materials[outer].ior, 1e-3f);
+#endif
+#if RT_LEVEL < 1
+    const RtMatExtra* x = m.extra ? &s.matExtra[m.extra - 1] : 0;
+    if (x && x->roundR > 0.0f && task.giDepth == 0 && !inSss)
+    {
+        N = rtRoundCorner(s, x->roundR, (x->flags & RT_X_ROUNDANY) != 0, tr.material, P, N, Ng, rtRand(rng), time);
+        sf.N = N;
+    }
+#endif
     N = rtBumpNormal(s, m, sf, N);
     if (rtSlotOn(m.normalMap)) N = rtNormalMapN(s, m, sf, N);
     if (rtDot(N, Ng) < 0.0f) N = rtNormalize(N - Ng * (1.01f * rtDot(N, Ng)));
 
     RtVec3 diffuse = rtDiffuseColor(s, m, sf);
     float  specLevel = rtSpecLevel(s, m, sf);
+#if RT_LEVEL < 1
+    float  a = (m.flags & RT_MF_VARY) || m.opacFall > 0.0f ? rtOpacityOne(s, m, sf) : rtOpacity(s, m, sf);
+#else
     float  a = rtOpacity(s, m, sf);
+#endif
+    const float a0 = a;
     if (a < 1.0f && s.giEnabled)
     {
         // Stochastic opacity: pass straight through with probability
@@ -4018,20 +5468,59 @@ RT_FUNC void rtShadeTask(const RtScene& s, RtRayTask task, bool found, const RtH
     RtVec3 baseCol = diffuse;
     RtBsdf b;
     float f0 = 0.04f;
-    if (m.priority > 0)
+    if (RT_L1(m.priority > 0))
     {
         f0 = (m.ior - outerIor) / rtMaxf(m.ior + outerIor, 1e-3f);     // e.g. 0.004 for glass in water
         f0 = f0 * f0;
     }
     rtMakeBsdf(s, m, sf, diffuse, specLevel, ndv, b, f0);
+#if RT_LEVEL < 1
+    if ((m.flags & RT_MF_SKIPINSIDE) && !entering && b.alpha > 0.01f) { b.F0 = rtV(0.0f, 0.0f, 0.0f); b.F90 = b.F0; }
+    // The material's own ways (RtMatExtra): what they change in b, and direct
+    // light that they work out themselves (xLight).
+    RtVec3 Ns = N;                  // the normal its reflections use
+    bool xLight = false, flake = false, strand = false;
+    if (x && !inSss)
+    {
+        if (x->filmNm > 0.0f)
+        {
+            RtVec3 R = rtThinFilm(s, *x, sf, ndv), rest = rtV(1.0f, 1.0f, 1.0f) - R;
+            b.F0 = R + b.F0 * rest; b.F90 = rtV(1.0f, 1.0f, 1.0f);
+            b.kd = b.kd * rest;
+            if (m.transmission > 0.0f)
+            {
+                // A bubble: what is not reflected goes straight through.
+                if (m.ior < 1.02f) { b.F0 = R; b.F90 = R; b.trans = rtClamp01(m.transmission); }
+                b.transTint = b.transTint * rest;
+            }
+        }
+        if (x->flakes > 0.0f && task.giDepth == 0)     // (bounced light: sparks all over the floor)
+        {
+            flake = rtFlake(s, *x, sf, Ns);
+            if (rtDot(Ns, V) < 0.05f) { Ns = N; flake = false; }
+        }
+        if (x->hair) { RtVec3 T; float thin; strand = rtStrand(sf, T, thin); }
+        xLight = strand || flake || x->diffRough > 0.0f || (x->flags & (RT_X_INK | RT_X_CAR));
+        if (x->flags & RT_X_CAR)
+        {
+            float e = powf(ndv, x->edgeBias);
+            b.kd = b.kd * e + x->edgeCol * (1.0f - e);
+        }
+    }
+#endif
+    // Max keeps the highlights of see-through surfaces at full strength (not
+    // where a cut-out leaves nothing).
+    if (a0 < 1.0f && !b.pbr) b.specLevel *= 1.0f / rtMaxf(a0, 0.05f);
+#if RT_LEVEL < 1
     if (s.sampler && task.sample >= 0)
     {
         b.ldsSeed = rtPixelSeed(s, sx, sy);
         b.ldsK = task.sample;
         b.ldsPair = (task.depth + task.giDepth) * 16;
     }
+#endif
     rtAnisoFrame(s, m, sf, N, b);
-    bool sssExit = task.sss > 0.0f && !entering;
+    bool sssExit = inSss && !entering;
     if (sssExit)
     {
         // Leaving a subsurface object: light comes in through the outside
@@ -4042,8 +5531,18 @@ RT_FUNC void rtShadeTask(const RtScene& s, RtRayTask task, bool found, const RtH
         b.coat = 0.0f; b.baseK = 1.0f; b.aniso = 0;
         refl = 0.0f; refr = 0.0f; a = 1.0f;
     }
-    if (m.model == RT_MODEL_STANDARD && m.selfIllumAmt > 0.0f)
-        b.kd = b.kd * (1.0f - rtClamp01(m.selfIllumAmt));   // self-illumination replaces lighting
+    if (m.model == RT_MODEL_STANDARD && (m.selfIllumAmt > 0.0f || (m.flags & RT_MF_SIMAP)))
+        b.kd = b.kd * (1.0f - rtSelfIllum(s, m, sf));   // self-illumination replaces lighting
+#if RT_LEVEL < 1
+    b.tag = tag;
+    if (behindMtl >= 0)
+    {
+        // Double Sided, Translucency: the other side's colour, lit from there, shows through.
+        const RtMaterial& mb = s.materials[behindMtl];
+        b.kd = b.kd * (1.0f - behindAmt); b.specLevel *= 1.0f - behindAmt;
+        b.kt = b.kt + rtDiffuseColor(s, mb, sf) * behindAmt;
+    }
+#endif
     diffuse = b.kd;
     bool canBounce = task.depth < s.maxDepth;
     if (b.pbr && b.alpha >= 0.01f && s.giEnabled && s.numEmit > 0)
@@ -4054,7 +5553,7 @@ RT_FUNC void rtShadeTask(const RtScene& s, RtRayTask task, bool found, const RtH
     if (task.pdfDiffuse != 0.0f && h.inst < 0 && s.giEnabled && s.numEmit > 0 && s.emitTotal > 0.0f)
     {
         // Reached by a diffuse or glossy bounce: weight against sampling it as a light.
-        float level = rtEmitLevel(m);
+        float level = rtEmitLevel(s.materials[tr.material]);
         float cosl = fabsf(rtDot(Ngeo, task.d));
         if (level > 0.0f && cosl > 1e-4f)
         {
@@ -4064,25 +5563,69 @@ RT_FUNC void rtShadeTask(const RtScene& s, RtRayTask task, bool found, const RtH
         }
     }
     RtVec3 directSpec = rtV(0.0f, 0.0f, 0.0f), directGloss = directSpec;
+#if RT_LEVEL < 1
+    if (x)
+    {
+        RtVec3 c; float ca;
+        if (rtSlotSample(s, x->addMap, sf, c, ca)) emit = emit + c * x->addMap.amount;
+    }
+    b.ownLight = xLight;
+#endif
     RtVec3 col = rtDirectLight(s, P, N, Ng, V, b, emit, rng, aov ? &directSpec : 0, time,
-                               aov ? &directGloss : 0);
+                               aov ? &directGloss : 0, lg, surfW);
+#if RT_LEVEL < 1
+    if (xLight)
+    {
+        RtVec3 sp;
+        col = col + rtExtraLight(s, *x, sf, N, Ns, flake, Ng, V, b.kd, m.roughness, strand, tag, rng, time, sp, lg, surfW) + sp;
+        directSpec = directSpec + sp;
+        if ((x->flags & RT_X_INK)) { b.kd = rtV(0.0f, 0.0f, 0.0f); }   // paint: the light of lamps only
+        else if (x->flags & RT_X_CAR) b.kd = b.kd * 0.65f;
+        else if (strand) b.kd = b.kd * 0.5f;
+        diffuse = b.kd;
+        // A flake mirrors its surroundings in place of the paint.
+        if (flake && (x->flags & RT_X_FLAKEENV))
+        {
+            b.F0 = x->flakeCol; b.F90 = x->flakeCol; b.alpha = b.ax = b.ay = x->flakeAlpha; b.aniso = 0; b.msComp = 1.0f;
+        }
+        else Ns = N;
+    }
+    if (x && (x->flags & RT_X_AO) && !sssExit)
+    {
+        // Ambient occlusion: nearby surfaces take away bounced and ambient light.
+        RtVec3 dir = rtCosineSample(N, rtRand(rng), rtRand(rng));
+        RtHit g;
+        float open = 1.0f;
+        if (rtDot(dir, Ng) > 0.0f && rtTrace(s, P + Ng * s.eps, dir, x->aoDist, false, g, time)) open = rtClamp01(g.t / rtMaxf(x->aoDist, 1e-6f));
+        RtVec3 k = x->aoDark * (1.0f - open) + rtV(open, open, open);
+        col = col + b.kd * x->aoAmbient * k;
+        diffuse = diffuse * k;
+    }
+#endif
     // Caustics: seen from the camera, directly or through glass and
     // mirrors (after a diffuse bounce they would be too faint to matter).
-    if (s.numPhotons > 0 && task.giDepth == 0 && rtMax3(b.kd) > 0.0f)
+    if (RT_L2(s.numPhotons > 0) && task.giDepth == 0 && rtMax3(b.kd) > 0.0f)
         col = col + b.kd * rtCausticLight(s, P, Ng);
     result = result + surfW * col;
 
     // Render elements: where this surface's light goes.
     RtVec3 litHere = rtV(0.0f, 0.0f, 0.0f);
-    if (aov)
+    if (RT_L2(aov))
     {
         RtVec3 dk = b.kd + b.kt;
         litHere = rtV(dk.x > 1e-3f ? 1.0f / dk.x : 0.0f, dk.y > 1e-3f ? 1.0f / dk.y : 0.0f,
                       dk.z > 1e-3f ? 1.0f / dk.z : 0.0f);
         if (task.cat >= 0)
-            rtAovAdd(aov, task.cat, surfW * col, task.litInv);
+            rtAovAdd(aov, task.cat, surfW * col, taskLit);
         else
         {
+#if RT_LEVEL < 1
+            if (s.extra & RT_EXTRA_SHADOW)
+            {
+                RtVec3 sc;
+                aov[RT_AOV_EXTRA].x += (1.0f - rtShadowRatio(s, P, N, Ng, tag, rng, time, sc)) * a * rtMinf(1.0f, rtMax3(task.weight));
+            }
+#endif
             if (s.aoDist > 0.0f)
             {
                 // Ambient occlusion: one cosine-weighted ray, open = 1.
@@ -4101,7 +5644,7 @@ RT_FUNC void rtShadeTask(const RtScene& s, RtRayTask task, bool found, const RtH
     int catDiff = firstHit ? RT_AOV_DIFFUSE : task.cat;
     int catRefl = firstHit ? RT_AOV_REFLECT : task.cat;
     int catRefr = firstHit ? RT_AOV_REFRACT : task.cat;
-    RtVec3 litNext = firstHit ? litHere : task.litInv;
+    RtVec3 litNext = firstHit ? litHere : taskLit;
 
     // Global illumination: light bouncing off other surfaces and the sky.
     RtVec3 transl = b.kt;
@@ -4115,7 +5658,7 @@ RT_FUNC void rtShadeTask(const RtScene& s, RtRayTask task, bool found, const RtH
         // behind, it lights translucent surfaces.
         float pdfSky;
         RtVec3 dir;
-        if (b.ldsSeed)
+        if (RT_L1(b.ldsSeed))
         {
             float u1, u2;
             rtLds2(b.ldsSeed, b.ldsK, b.ldsPair + 3, u1, u2);
@@ -4163,9 +5706,11 @@ RT_FUNC void rtShadeTask(const RtScene& s, RtRayTask task, bool found, const RtH
     RtVec3 wSpec = rtV(0.0f, 0.0f, 0.0f), wTrans = wSpec, dSpec = R, dTrans = task.d;
     RtVec3 wCoat = wSpec, dCoat = R;
     float qSpec = 0.0f, qTrans = 0.0f, pdfSpec = 0.0f, qCoat = 0.0f;
+#if RT_LEVEL < 1
     int chanNext = task.chan;
+#endif
     bool tir = false;
-    if (b.pbr && canBounce && b.coat > 0.0f)
+    if (RT_L1(b.pbr && canBounce && b.coat > 0.0f))
     {
         // Clear coat reflection (GGX, IOR 1.5).
         RtVec3 H = rtGgxSampleH(N, b.coatAlpha, rtRand(rng), rtRand(rng));
@@ -4186,28 +5731,35 @@ RT_FUNC void rtShadeTask(const RtScene& s, RtRayTask task, bool found, const RtH
     }
     if (b.pbr && canBounce)
     {
+#if RT_LEVEL < 1
+        const RtVec3 Nn = Ns;
+        const float ndn = rtMaxf(rtDot(Nn, V), 1e-4f);
+#else
+        const RtVec3 Nn = N;
+        const float ndn = ndv;
+#endif
         RtVec3 H;
-        if (b.ldsSeed)
+        if (RT_L1(b.ldsSeed))
         {
             float u1, u2;
             rtLds2(b.ldsSeed, b.ldsK, b.ldsPair + 4, u1, u2);
-            H = rtSpecSampleH(b, N, u1, u2);
+            H = rtSpecSampleH(b, Nn, u1, u2);
         }
-        else H = rtSpecSampleH(b, N, rtRand(rng), rtRand(rng));
+        else H = rtSpecSampleH(b, Nn, rtRand(rng), rtRand(rng));
         float vdh = rtDot(V, H);
         if (vdh > 0.0f)
         {
             RtVec3 L = H * (2.0f * vdh) - V;
-            float ndl = rtDot(N, L), ndh = rtMaxf(rtDot(N, H), 1e-4f);
+            float ndl = rtDot(Nn, L), ndh = rtMaxf(rtDot(Nn, H), 1e-4f);
             if (ndl > 0.0f && rtDot(L, Ng) > 0.0f)
             {
                 RtVec3 F = rtSpecF(b, vdh);
                 // Estimator for D-sampled GGX: F * G * (V.H) / ((N.V)(N.H)).
-                float w = rtSpecG(b, N, V, L, ndv, ndl) * vdh / (ndv * ndh);
-                wSpec = surfW * F * w;
+                float w = rtSpecG(b, Nn, V, L, ndn, ndl) * vdh / (ndn * ndh);
+                wSpec = surfW * F * (RT_L1(m.reflDim > 0.0f) ? w * (1.0f - m.reflDim) : w);
                 dSpec = L;
                 if (b.glossLights == 1)
-                    pdfSpec = -rtMaxf(rtSpecD(b, N, H, ndh) * ndh / (4.0f * vdh), 1e-6f);
+                    pdfSpec = -rtMaxf(rtSpecD(b, Nn, H, ndh) * ndh / (4.0f * vdh), 1e-6f);
                 qSpec = rtMax3(wSpec);
             }
         }
@@ -4225,6 +5777,7 @@ RT_FUNC void rtShadeTask(const RtScene& s, RtRayTask task, bool found, const RtH
             // its own IOR (red lower, blue higher).
             float ior = m.ior;
             RtVec3 chanW = rtV(1.0f, 1.0f, 1.0f);
+#if RT_LEVEL < 1
             if (m.dispersion > 0.0f)
             {
                 if (chanNext < 0)
@@ -4234,6 +5787,7 @@ RT_FUNC void rtShadeTask(const RtScene& s, RtRayTask task, bool found, const RtH
                 }
                 ior += m.dispersion * 0.5f * (float)(chanNext - 1);
             }
+#endif
             float eta = entering ? outerIor / rtMaxf(ior, 1e-3f) : rtMaxf(ior, 1e-3f) / outerIor;
             float k = 1.0f - eta * eta * (1.0f - cosi * cosi);
             if (cosi > 0.0f && k >= 0.0f)
@@ -4258,6 +5812,20 @@ RT_FUNC void rtShadeTask(const RtScene& s, RtRayTask task, bool found, const RtH
             }
         }
     }
+#if RT_LEVEL < 1
+    if ((m.flags & RT_MF_SKIPINSIDE) && !entering) qSpec = 0.0f;
+    if (x && (x->flags & RT_X_REFLDIST) && qSpec > 0.0f)
+    {
+        // Reflections fade out with distance, to a colour or the background.
+        RtHit g;
+        float k = rtTrace(s, Pofs, dSpec, x->reflDist, false, g, time) ? 1.0f - g.t / x->reflDist : 0.0f;
+        RtVec3 away = (x->flags & RT_X_REFLDISTCOL) ? x->reflDistCol : (s.envCdfW > 0 ? rtSkyRadiance(s, dSpec) : rtBackground(s, dSpec, sx, sy));
+        RtVec3 c = wSpec * away * (1.0f - k);
+        result = result + c;
+        rtAovAdd(aov, catRefl, c, litNext);
+        wSpec = wSpec * k; qSpec *= k;
+    }
+#endif
     if (qSpec < kMinW) qSpec = 0.0f;
     if (qTrans < kMinW) qTrans = 0.0f;
     if (qCoat < kMinW) qCoat = 0.0f;
@@ -4277,7 +5845,7 @@ RT_FUNC void rtShadeTask(const RtScene& s, RtRayTask task, bool found, const RtH
         float Q = qDiff + qBehind + qRefr + qRefl + qSpec + qTrans + qTransl + qCoat;
         if (Q <= 0.0f) return;
         float r = rtRand(rng);
-        if (b.ldsSeed) { float u2; rtLds2(b.ldsSeed, b.ldsK, b.ldsPair + 5, r, u2); }
+        if (RT_L1(b.ldsSeed)) { float u2; rtLds2(b.ldsSeed, b.ldsK, b.ldsPair + 5, r, u2); }
         r *= Q;
         // Walk the cumulative weights (plain compares, no array: an
         // array indexed at run time would live in local memory).
@@ -4294,7 +5862,7 @@ RT_FUNC void rtShadeTask(const RtScene& s, RtRayTask task, bool found, const RtH
         wTransl = wTransl * scale; wCoat = wCoat * scale;
         // Russian roulette past the set GI bounces: continue with
         // probability p, brighter by 1/p (unbiased, ends dark paths).
-        if (task.giDepth >= s.giBounces && s.giMaxBounces > s.giBounces)
+        if (RT_L1(task.giDepth >= s.giBounces && s.giMaxBounces > s.giBounces))
         {
             float pc = rtMinf(0.95f, Q);
             if (rtRand(rng) >= pc) return;
@@ -4313,10 +5881,11 @@ RT_FUNC void rtShadeTask(const RtScene& s, RtRayTask task, bool found, const RtH
     }
 
     // Diffuse bounce (cosine-weighted: the cosine and pdf cancel).
+    const RtVec3 Pin = P - Ng * s.eps;      // on the other side
     if (qDiff > 0.0f && sink.Room())
     {
         RtVec3 dir;
-        if (b.ldsSeed)
+        if (RT_L1(b.ldsSeed))
         {
             float u1, u2;
             rtLds2(b.ldsSeed, b.ldsK, b.ldsPair + 6, u1, u2);
@@ -4326,13 +5895,8 @@ RT_FUNC void rtShadeTask(const RtScene& s, RtRayTask task, bool found, const RtH
         if (rtDot(dir, Ng) > 0.0f)
         {
             RtRayTask& t = sink.Push();
-            t.o = Pofs; t.d = dir; t.weight = wDiff;
-            t.travelled = travelled; t.pdfDiffuse = rtMaxf(rtDot(N, dir) * kInvPi, 1e-6f);
-            t.depth = task.depth; t.giDepth = task.giDepth + 1; t.layers = task.layers;
-            t.primary = 0;
-            t.sigma = task.sigma;
-            t.cat = catDiff; t.litInv = litNext; t.chan = task.chan; t.sss = 0.0f; t.sssAlbedo = rtV(0.0f, 0.0f, 0.0f);
-        t.sample = task.sample; t.inside = task.inside;
+            rtNextTask(t, task, Pofs, dir, wDiff, travelled, rtMaxf(rtDot(N, dir) * kInvPi, 1e-6f), catDiff, litNext);
+            t.giDepth = task.giDepth + 1;
         }
     }
 
@@ -4343,13 +5907,8 @@ RT_FUNC void rtShadeTask(const RtScene& s, RtRayTask task, bool found, const RtH
         if (rtDot(dir, Ng) < 0.0f)
         {
             RtRayTask& t = sink.Push();
-            t.o = P - Ng * s.eps; t.d = dir; t.weight = wTransl;
-            t.travelled = travelled; t.pdfDiffuse = rtMaxf(-rtDot(N, dir) * kInvPi, 1e-6f);
-            t.depth = task.depth; t.giDepth = task.giDepth + 1; t.layers = task.layers;
-            t.primary = 0;
-            t.sigma = task.sigma;
-            t.cat = catDiff; t.litInv = litNext; t.chan = task.chan; t.sss = 0.0f; t.sssAlbedo = rtV(0.0f, 0.0f, 0.0f);
-        t.sample = task.sample; t.inside = task.inside;
+            rtNextTask(t, task, Pin, dir, wTransl, travelled, rtMaxf(-rtDot(N, dir) * kInvPi, 1e-6f), catDiff, litNext);
+            t.giDepth = task.giDepth + 1;
         }
     }
 
@@ -4357,13 +5916,8 @@ RT_FUNC void rtShadeTask(const RtScene& s, RtRayTask task, bool found, const RtH
     if (qBehind > 0.0f && sink.Room())
     {
         RtRayTask& t = sink.Push();
-        t.o = P - Ng * s.eps; t.d = task.d; t.weight = wBehind;
-        t.travelled = travelled; t.pdfDiffuse = task.pdfDiffuse;
-        t.depth = task.depth; t.giDepth = task.giDepth; t.layers = task.layers + 1;
-        t.primary = task.primary;
-        t.sigma = task.sigma;
-        t.cat = task.cat; t.litInv = task.litInv; t.chan = task.chan; t.sss = 0.0f; t.sssAlbedo = rtV(0.0f, 0.0f, 0.0f);
-        t.sample = task.sample; t.inside = task.inside;
+        rtNextTask(t, task, Pin, task.d, wBehind, travelled, task.pdfDiffuse, task.cat, taskLit);
+        t.layers = task.layers + 1; t.primary = task.primary;
     }
 
     // Refraction (Raytrace map in the Refraction slot).
@@ -4373,72 +5927,54 @@ RT_FUNC void rtShadeTask(const RtScene& s, RtRayTask task, bool found, const RtH
         float cosi = -rtDot(N, task.d);
         float k = 1.0f - eta * eta * (1.0f - cosi * cosi);
         RtRayTask& t = sink.Push();
-        if (k >= 0.0f)
-        {
-            t.d = rtNormalize(task.d * eta + N * (eta * cosi - sqrtf(k)));
-            t.o = P - Ng * s.eps;
-        }
-        else
-        {
-            t.d = R;                      // total internal reflection
-            t.o = P + Ng * s.eps;
-        }
-        t.weight = wRefr; t.travelled = travelled; t.pdfDiffuse = 0.0f;
-        t.depth = task.depth + 1; t.giDepth = task.giDepth; t.layers = task.layers; t.primary = 0;
-        t.sigma = task.sigma;
-        t.cat = catRefr; t.litInv = litNext; t.chan = task.chan; t.sss = 0.0f; t.sssAlbedo = rtV(0.0f, 0.0f, 0.0f);
-        t.sample = task.sample; t.inside = task.inside;
+        // k < 0: total internal reflection
+        rtNextTask(t, task, k >= 0.0f ? Pin : Pofs,
+                   k >= 0.0f ? rtNormalize(task.d * eta + N * (eta * cosi - sqrtf(k))) : R,
+                   wRefr, travelled, 0.0f, catRefr, litNext);
+        t.depth = task.depth + 1;
     }
 
     // PBR glossy reflection.
     if (qSpec > 0.0f && sink.Room())
     {
         RtRayTask& t = sink.Push();
-        t.o = P + Ng * s.eps; t.d = dSpec; t.weight = wSpec;
-        t.travelled = travelled; t.pdfDiffuse = pdfSpec;
-        t.depth = task.depth + 1; t.giDepth = task.giDepth; t.layers = task.layers; t.primary = 0;
-        t.sigma = task.sigma;
-        t.cat = catRefl; t.litInv = litNext; t.chan = task.chan; t.sss = 0.0f; t.sssAlbedo = rtV(0.0f, 0.0f, 0.0f);
-        t.sample = task.sample; t.inside = task.inside;
+        rtNextTask(t, task, Pofs, dSpec, wSpec, travelled, pdfSpec, catRefl, litNext);
+        t.depth = task.depth + 1;
     }
 
     // PBR transmission (glass), rough if the material is rough.
     if (qTrans > 0.0f && sink.Room())
     {
         RtRayTask& t = sink.Push();
-        t.o = tir ? P + Ng * s.eps : P - Ng * s.eps; t.d = dTrans; t.weight = wTrans;
-        t.travelled = travelled; t.pdfDiffuse = 0.0f;
-        t.depth = task.depth + 1; t.giDepth = task.giDepth; t.layers = task.layers; t.primary = 0;
-        t.cat = catRefr; t.litInv = litNext; t.chan = (signed char)chanNext; t.sss = 0.0f; t.sssAlbedo = rtV(0.0f, 0.0f, 0.0f);
-        t.sample = task.sample; t.inside = task.inside;
+        rtNextTask(t, task, tir ? Pofs : Pin, dTrans, wTrans, travelled, 0.0f, catRefr, litNext);
+        t.depth = task.depth + 1;
+#if RT_LEVEL < 1
+        t.chan = (signed char)chanNext;
         if (m.sssRadius > 0.0f && entering)
         {
             t.sss = 1.0f / m.sssRadius;
             t.sssAlbedo = rtV(rtSssAlbedo1(baseCol.x), rtSssAlbedo1(baseCol.y), rtSssAlbedo1(baseCol.z));
         }
         // Into an absorbing object, or back out into the air.
-        t.sigma = task.sigma;
         if (m.priority > 0 && !tir)
         {
-            rtInsideCross(t.inside, tr.material, entering);
+            rtInsideCross(t.inside, mi, entering);
             int fill = rtInsideTop(s, t.inside, -1);
             t.sigma = fill >= 0 && rtHasAbsorb(s.materials[fill]) ? rtAbsorbSigma(s.materials[fill]) : rtV(0.0f, 0.0f, 0.0f);
         }
-        else if (rtHasAbsorb(m) && !tir)
+        else
+#endif
+        if (rtHasAbsorb(m) && !tir)
             t.sigma = entering ? rtAbsorbSigma(m) : rtV(0.0f, 0.0f, 0.0f);
     }
 
     // Clear coat reflection (glowing objects and sky counted fully; lights
     // through the coat lobe in rtOneLight).
-    if (qCoat > 0.0f && sink.Room())
+    if (RT_L1(qCoat > 0.0f) && sink.Room())
     {
         RtRayTask& t = sink.Push();
-        t.o = P + Ng * s.eps; t.d = dCoat; t.weight = wCoat;
-        t.travelled = travelled; t.pdfDiffuse = -1e6f;
-        t.depth = task.depth + 1; t.giDepth = task.giDepth; t.layers = task.layers; t.primary = 0;
-        t.sigma = task.sigma;
-        t.cat = catRefl; t.litInv = litNext; t.chan = task.chan; t.sss = 0.0f; t.sssAlbedo = rtV(0.0f, 0.0f, 0.0f);
-        t.sample = task.sample; t.inside = task.inside;
+        rtNextTask(t, task, Pofs, dCoat, wCoat, travelled, -1e6f, catRefl, litNext);
+        t.depth = task.depth + 1;
     }
 
     // Reflection (Raytrace / Reflect-Refract / Flat Mirror map), added
@@ -4446,12 +5982,8 @@ RT_FUNC void rtShadeTask(const RtScene& s, RtRayTask task, bool found, const RtH
     if (qRefl > 0.0f && sink.Room())
     {
         RtRayTask& t = sink.Push();
-        t.o = P + Ng * s.eps; t.d = R; t.weight = wRefl;
-        t.travelled = travelled; t.pdfDiffuse = 0.0f;
-        t.depth = task.depth + 1; t.giDepth = task.giDepth; t.layers = task.layers; t.primary = 0;
-        t.sigma = task.sigma;
-        t.cat = catRefl; t.litInv = litNext; t.chan = task.chan; t.sss = 0.0f; t.sssAlbedo = rtV(0.0f, 0.0f, 0.0f);
-        t.sample = task.sample; t.inside = task.inside;
+        rtNextTask(t, task, Pofs, R, wRefl, travelled, 0.0f, catRefl, litNext);
+        t.depth = task.depth + 1;
     }
 }
 
@@ -4469,14 +6001,7 @@ RT_FUNC void rtShadeRay(const RtScene& s, RtVec3 o, RtVec3 d, float sx, float sy
 
     RtRayTask stack[RT_RAY_STACK];
     int sp = 0;
-    stack[sp].o = o; stack[sp].d = d; stack[sp].weight = rtV(1.0f, 1.0f, 1.0f);
-    stack[sp].travelled = 0.0f; stack[sp].pdfDiffuse = 0.0f;
-    stack[sp].depth = 0; stack[sp].giDepth = 0; stack[sp].layers = 0; stack[sp].primary = 1;
-    stack[sp].sigma = rtV(0.0f, 0.0f, 0.0f);
-    stack[sp].cat = -1; stack[sp].litInv = stack[sp].sigma;
-    stack[sp].chan = -1; stack[sp].sss = 0.0f; stack[sp].sssAlbedo = stack[sp].sigma;
-    stack[sp].sample = (short)sample; rtInsideClear(stack[sp].inside);
-    sp++;
+    rtFirstTask(stack[sp++], o, d, sample);
 
     RtVec3 result = rtV(0.0f, 0.0f, 0.0f);
     float escaped = 0.0f;      // camera-ray weight that reached the background
@@ -4490,7 +6015,7 @@ RT_FUNC void rtShadeRay(const RtScene& s, RtVec3 o, RtVec3 d, float sx, float sy
         bool found = rtTrace(s, task.o, task.d, RT_INF, false, h, time);
         RtVec3 before = result;
         rtShadeTask(s, task, found, h, sx, sy, time, rng, result, escaped, aov, sink);
-        if (s.indirectClamp > 0.0f && task.giDepth > 0) result = before + rtClampBounce(s, result - before);
+        if (RT_L1(s.indirectClamp > 0.0f) && task.giDepth > 0) result = before + rtClampBounce(s, result - before);
     }
 
     alpha = rtClamp01(1.0f - escaped);
@@ -4523,7 +6048,7 @@ RT_FUNC void rtCameraSample(const RtScene& s, int x, int y, int aa, int k, RtVec
     if (s.cam.lensRadius > 0.0f)
     {
         lu = rtRand(jr); lv = rtRand(jr);
-        if (s.sampler) rtLds2(pixelSeed, k, 1000, lu, lv);
+        if (RT_L1(s.sampler)) rtLds2(pixelSeed, k, 1000, lu, lv);
     }
     time = s.motionBlur ? rtRand(jr) : 0.5f;
     rtCameraRay(s.cam, sx, sy, o, d, lu, lv, time);
@@ -4542,17 +6067,25 @@ RT_FUNC void rtAddSample(const RtScene& s, RtVec3 c, float a, const RtVec3* av, 
     c = c * clampK;
     sum[0] += c.x; sum[1] += c.y; sum[2] += c.z; sum[3] += a;
     if (aovSum)
-        for (int q = 0; q < RT_AOV_COUNT; q++)
+    {
+#if RT_LEVEL < 1
+        const int na = s.numAov;
+#else
+        const int na = RT_AOV_COUNT;
+#endif
+        for (int q = 0; q < na; q++)
         {
-            RtVec3 v = q == RT_AOV_AO ? av[q] : av[q] * s.exposure * clampK;   // AO: a plain 0..1
+            // Ambient occlusion, shadow, velocity: plain numbers.
+            RtVec3 v = q == RT_AOV_AO || q == RT_AOV_EXTRA ? av[q] : av[q] * s.exposure * clampK;
             aovSum[q * 3 + 0] += v.x; aovSum[q * 3 + 1] += v.y; aovSum[q * 3 + 2] += v.z;
         }
+    }
 }
 
 // Adds samples [s0, s1) of pixel (x, y) to sum (rgb + alpha, not yet
 // divided). Splitting a pixel's samples across calls gives the same
 // result as one call, so the GPU can keep each launch short.
-// aovSum (optional): RT_AOV_COUNT x rgb sums for the render elements.
+// aovSum (optional): s.numAov x rgb sums for the render elements.
 RT_FUNC void rtRenderSamples(const RtScene& s, int x, int y, int aa, int s0, int s1, float* sum,
                              float* aovSum = 0)
 {
@@ -4562,11 +6095,11 @@ RT_FUNC void rtRenderSamples(const RtScene& s, int x, int y, int aa, int s0, int
         float sx, sy, time, a;
         unsigned int seed;
         rtCameraSample(s, x, y, aa, k, o, d, sx, sy, seed, time);
-        RtVec3 av[RT_AOV_COUNT];
-        if (aovSum)
-            for (int q = 0; q < RT_AOV_COUNT; q++) av[q] = rtV(0.0f, 0.0f, 0.0f);
-        rtShadeRay(s, o, d, sx, sy, seed, c, a, aovSum ? av : 0, time, k);
-        rtAddSample(s, c, a, av, sum, aovSum);
+        RtVec3 av[RT_LEVEL < 1 ? RT_AOV_MAX : (RT_LEVEL < 2 ? RT_AOV_COUNT : 1)];
+        if (RT_L2(aovSum))
+            for (int q = 0; q < (RT_LEVEL < 1 ? s.numAov : RT_AOV_COUNT); q++) av[q] = rtV(0.0f, 0.0f, 0.0f);
+        rtShadeRay(s, o, d, sx, sy, seed, c, a, RT_L2(aovSum) ? av : 0, time, k);
+        rtAddSample(s, c, a, av, sum, RT_L2(aovSum) ? aovSum : 0);
     }
 }
 
@@ -4579,5 +6112,32 @@ RT_FUNC void rtRenderPixel(const RtScene& s, int x, int y, int aa, float* rgba)
     float inv = 1.0f / (float)n;
     rgba[0] = sum[0] * inv; rgba[1] = sum[1] * inv; rgba[2] = sum[2] * inv; rgba[3] = sum[3] * inv;
 }
+
+// The feature level (RT_LEVEL) a scene needs; host arrays. aov: render elements
+// are wanted.
+#if RT_LEVEL == 0
+inline int rtSceneLevel(const RtScene& s, bool aov)
+{
+    if (s.mediumDensity > 0.0f || s.aerialDist > 0.0f || s.cloudCover > 0.0f || s.numVolumes > 0 || s.sampler
+        || s.indirectClamp > 0.0f || s.giMaxBounces > s.giBounces || s.numLightTree > 0
+        || s.numAov > RT_AOV_COUNT || s.inkWidth > 0.0f || s.numLightMask > 0 || s.cam.clipFar > 0.0f || s.cam.pano) return 0;
+    for (int i = 0; i < s.numLights; i++)
+    {
+        const RtLight& L = s.lights[i];
+        if ((L.flags & ~RT_LF_ONESIDED) || L.moving || L.projTex >= 0 || L.minDist > 0.0f || L.shDens != 1.0f || rtMax3(L.shColor) > 0.0f) return 0;
+    }
+    int level = aov || s.aoDist > 0.0f || s.numProcOps > 0 || s.numFogs > 0 || s.numMotions > 0 || s.motionBlur
+                || s.numDeformTris > 0 || s.numPhotons > 0 ? 1 : 2;
+    for (int i = 0; i < s.numMaterials; i++)
+    {
+        const RtMaterial& m = s.materials[i];
+        if (m.extra || m.mixKind || m.opacFall > 0.0f || (m.flags & ~(RT_MF_ONESIDED | RT_MF_BUMP2D)) || m.refl90 > 0.0f) return 0;
+        if (m.model == RT_MODEL_STANDARD) continue;
+        if (m.sheen > 0.0f || m.coat > 0.0f || m.sssRadius > 0.0f || m.dispersion > 0.0f || m.priority > 0) return 0;
+        if (m.anisotropy > 0.0f) level = 1;
+    }
+    return level;
+}
+#endif
 
 #endif // RTCORE_H

@@ -76,6 +76,9 @@ struct PostFxSettings
     float grain;        // film grain amount (0 = off; ~0.1)
     int   filmic;       // 1: filmic tone curve (only without a Max exposure control)
     unsigned int seed;  // grain pattern
+    // Which part of the full picture this is (crop, region, blowup): its corner
+    // in full pixels, full pixels per pixel here, the full size.
+    float x0, y0, inv, fullW, fullH;
 };
 void PostEffects(float* rgba, int w, int h, const PostFxSettings& s);
 

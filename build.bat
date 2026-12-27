@@ -42,15 +42,16 @@ if errorlevel 1 (
 )
 
 if not exist build mkdir build
-del /q build\*.* >nul 2>&1
+rem (only this build's own files: the CUDA back ends stay)
+del /q build\*.obj build\gpurender.* >nul 2>&1
 
 set CFLAGS=/nologo /c /O2 /Oy- /MD /EHa /GR /GS- /Gy /fp:fast /W3 /Zi /Fdbuild\gpurender.cpdb.pdb /Fobuild\ /I"%MAXSDK%\include" /D_SECURE_SCL=0 /DNDEBUG /DWIN32 /D_WINDOWS /DWIN64 /D_CRT_SECURE_NO_DEPRECATE /D_CRT_NONSTDC_NO_DEPRECATE /D_SCL_SECURE_NO_DEPRECATE /DISOLATION_AWARE_ENABLED=1 @"%MAXSDK%\ProjectSettings\AdditionalCompilerOptions64.txt"
 
 set LIBS=core.lib geom.lib maxutil.lib mesh.lib bmm.lib paramblk2.lib maxscrpt.lib comctl32.lib user32.lib gdi32.lib kernel32.lib
 
 call :step rc /d _M_AMD64 /i "%MAXSDK%\include" /fo build\gpurender.res gpurender.rc || goto fail
-call :step cl %CFLAGS% gpurender.cpp export.cpp rtbuild.cpp cpurender.cpp mapeval.cpp pbrmtl.cpp denoise.cpp || goto fail
-call :step link /nologo /DLL /MACHINE:X64 /SUBSYSTEM:WINDOWS /DEF:gpurender.def /OUT:build\gpurender.dlr /IMPLIB:build\gpurender.lib /LIBPATH:"%MAXSDK%\x64\lib" /DEBUG /PDB:build\gpurender.pdb /OPT:REF /OPT:ICF /MANIFEST /MANIFESTFILE:build\gpurender.dlr.manifest /NODEFAULTLIB:libcmt.lib /NODEFAULTLIB:libcmtd.lib /NODEFAULTLIB:msvcrtd.lib build\gpurender.obj build\export.obj build\rtbuild.obj build\cpurender.obj build\mapeval.obj build\pbrmtl.obj build\denoise.obj build\gpurender.res %LIBS% || goto fail
+call :step cl %CFLAGS% gpurender.cpp backends.cpp panel.cpp settings.cpp activeshade.cpp export.cpp exportenv.cpp rtbuild.cpp cpurender.cpp mapeval.cpp pbrmtl.cpp denoise.cpp volumes.cpp || goto fail
+call :step link /nologo /DLL /MACHINE:X64 /SUBSYSTEM:WINDOWS /DEF:gpurender.def /OUT:build\gpurender.dlr /IMPLIB:build\gpurender.lib /LIBPATH:"%MAXSDK%\x64\lib" /DEBUG /PDB:build\gpurender.pdb /OPT:REF /OPT:ICF /MANIFEST /MANIFESTFILE:build\gpurender.dlr.manifest /NODEFAULTLIB:libcmt.lib /NODEFAULTLIB:libcmtd.lib /NODEFAULTLIB:msvcrtd.lib build\gpurender.obj build\backends.obj build\panel.obj build\settings.obj build\activeshade.obj build\export.obj build\exportenv.obj build\rtbuild.obj build\cpurender.obj build\mapeval.obj build\pbrmtl.obj build\denoise.obj build\volumes.obj build\gpurender.res %LIBS% || goto fail
 call :step mt /nologo -manifest build\gpurender.dlr.manifest -outputresource:"build\gpurender.dlr;#2" || goto fail
 
 >> "%LOG%" echo.

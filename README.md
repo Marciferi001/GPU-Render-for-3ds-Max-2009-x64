@@ -1,4 +1,4 @@
-# GPU Render 2.1 for 3ds Max 2009 x64
+# GPU Render 3.0 for 3ds Max 2009 x64
 
 ![GPU Render: test scene with path-traced global illumination](docs/img/gi_1440p.jpg)
 
@@ -27,8 +27,13 @@ Close Max, copy `gpurender.dlr` and the `gpurender_cuda*.dll` files into
 
 | File | Contents |
 |---|---|
-| `gpurender.cpp` | Renderer plugin: settings rollup, render flow, CUDA DLL loading |
-| `export.cpp/.h` | Max scene -> render data: geometry, materials (Standard, GPU PBR), maps, lights (incl. IES web), environment |
+| `gpurender.cpp/.h` | Renderer plugin: open / render / close, work queue |
+| `panel.cpp`, `settings.cpp`, `activeshade.cpp` | Render Setup rollups; saving, options and MAXScript functions; ActiveShade |
+| `backends.cpp/.h` | Loading the CUDA DLLs, choosing GPUs |
+| `progress.h` | A stopped render kept to go on with later |
+| `export.cpp/.h` | Max scene -> render data: geometry, materials (Standard, GPU PBR), maps, lights (incl. IES web) |
+| `exportenv.cpp/.h` | Environment maps, skies, fog |
+| `volumes.cpp/.h` | Smoke and fire: voxel files, particles |
 | `rtcore.h` | Ray tracing core shared by CPU and GPU: BVH, materials, maps, lights, path tracer |
 | `rtbuild.cpp/.h` | Scene container: BVH builder, textures, sampling tables |
 | `cuda/gpukernel.cu` | CUDA back end: multi-GPU progressive/adaptive rendering, buckets, GPU denoiser |
@@ -38,7 +43,7 @@ Close Max, copy `gpurender.dlr` and the `gpurender_cuda*.dll` files into
 | `mapeval.cpp/.h` | ShadeContext for evaluating Max maps outside a render |
 | `pbrmtl.cpp/.h` | GPU PBR Material plugin |
 | `gpurender.rc`, `resource.h`, `gpurender.def` | Dialogs, strings, exports |
-| `scripts/` | MAXScript tools, including the scatter tool (`GPURender_Scatter.ms`), the ocean generator (`GPURender_Ocean.ms`) and the material converter |
+| `scripts/` | MAXScript tools, including the scatter tool (`GPURender_Scatter.ms`), the ocean generator (`GPURender_Ocean.ms`), smoke and fire (`GPURender_Smoke.ms`, with `GPURender_Blender_Smoke.py` for Blender) and the material converter |
 | `tests/` | MAXScript test scenes, probes, test data and the image regression check (see `tests/README.md`) |
 | `docs/` | Documentation |
 

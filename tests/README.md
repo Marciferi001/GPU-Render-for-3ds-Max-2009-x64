@@ -71,6 +71,30 @@ Probes for mental ray's daylight and exposure, and Tiles (mental ray or Scanline
 
 | Probe | What it checks |
 |---|---|
+| v3_pflow.ms | Particle Flow as smoke: `output/v3_pflow.png`, `output/v3_pflow.txt` (300 particles at frame 50) |
+| v3_speed.ms | the benchmark with each size of the GPU program forced (`grtest --level`), three times each: `output/v3_speed.txt`; the checksums must be equal |
+| bug_hunt.ms | the long bug hunt: about 200 awkward scenes for every feature, many with a Scanline picture to compare; `global BHOnly = #("light_*")` picks some. Then `python bug_hunt.py`: differences and contact sheets in `output/bh` |
+| bug_hunt2.ms, bug_hunt3.ms | rounds 2 and 3: saving, regions, elements, denoiser, map slots / continued renders after a change, ocean, converter, hair, animation (`BH2Only`, `BH3Only` pick cases) |
+| bump2d_fit.ms, ortho_fit.ms | how Scanline bumps 2D maps, and how it frames an orthographic camera |
+| retest_300.ms, 300b to 300j | retest after a fix build: earlier wrong cases, UV noise, Blur by Object / Material ID, light mixer against a real render, undo, old scenes, speed (logs `output/retest_*.txt`) |
+| as_auto.ms, as_long.ms | ActiveShade: ten changes in a row / 300 changes, one a second, with Max's memory (`output/as_long.txt`) |
+| grs_to_21/ | rewrites a 3.0 scene file (.grs) as a 2.1 one, so the released 2.1 grtest.exe can time the same scene (retest_300j.ms) |
+| matlib_check.ms | every material of the material library on a ball: `output/matlib_*.png`, `matlib.txt` |
+| mtl_refs.ms | Max's other materials against Scanline and mental ray: `output/mtl/*_scan.png`, `*_mr.png`, `*_gpu.png` |
+| measure_300.ms, vfog_full.ms | Volume Fog's noise and density against Scanline; the properties of mental ray's materials (`output/mr_props.txt`); more bug hunt scenes |
+| check_300k.ms, check_300l.ms | All checks of the last 3.0 features in one go; the second repeats what was corrected on 27 Dec |
+| units_test.ms, crop_fx.ms | Photometric lights in five system units and the sun at four latitudes against Scanline; image effects in a crop |
+| atmo_last.ms | Every atmosphere effect alone and together, camera inside, 20 fogs, against Scanline |
+| check_300m.ms | The checks of 27 Dec evening, then the suite (GR_REMOTE = shared folder: on the other PC, internal) |
+| check_301.ms | Plugin files, smoke settings with comma or point, Campfire and 360 demos, fire light, atmospheres |
+| speed_301.ms | Heavy scenes and benchmark saved again, 2.1 against 3.0 |
+| check_301b.ms | Campfire picture, 2.1 against 3.0, then the suite |
+| rows_check.ms | Mixed materials inside each other, Matte/Shadow with a photo and alpha, fire as a light against bounce light only, Shadow and Velocity elements |
+| demos_check.ms | Builds and renders the four demo scenes |
+| hair_shade.ms | Hair shading on a real Hair and Fur ball: off, soft, realistic, lit from behind |
+| test_300k.ms | The last features of 3.0: flakes, film, hair shading, 360 degree pictures, settings saved with the scene |
+| ortho_fit.ms, mtl_props.ms, mtl_subs.ms | how Scanline frames orthographic cameras; the materials' settings and where they are kept |
+| v3_check.ms | version 3.0, one small scene per feature: smoke file with fire, particles as smoke, glass shadows, cloud shadows, Output curve and Color Correction Advanced (GPU / Scanline), 3,000 lights, a render stopped and continued against one in one go; `output/v3_*.png`, `output/v3_out.txt` |
 | mrfg_view.ms | grey box in `scenes/daylight_mr.max`, perspective view: mental ray (Final Gather off/on) and GPU Render (GI) as .hdr; options MFTime, MFHaze, MFSunOn, MFExposure (mr Photographic, EV 15), MFVariant, MFTag. Compare with `python probes/mrfg_compare.py output <tag>...` (GPU / mental ray on the box, about 1.0) |
 | mrsky_sunview.ms | the sky around the sun (mental ray and GPU), to compare the sun disc and glow |
 | mrexpo_curve.ms | mental ray's mr Photographic Exposure curve (plane facing the mr Sun, with and without the control); options MXProps, MXWhiteOnly, MXMults, MXTag |

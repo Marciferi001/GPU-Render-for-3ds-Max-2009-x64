@@ -4,11 +4,11 @@
 
 LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_US
 
-IDD_GPURENDER_PANEL DIALOGEX 0, 0, 217, 410
+IDD_GPURENDER_PANEL DIALOGEX 0, 0, 217, 424
 STYLE DS_SETFONT | WS_CHILD | WS_VISIBLE
 FONT 8, "MS Sans Serif"
 BEGIN
-    LTEXT   "GPU Render 2.1", IDC_STATIC, 7, 6, 203, 10
+    LTEXT   "GPU Render 3.0", IDC_STATIC, 7, 6, 203, 10
     LTEXT   "Ray tracing, path tracing, denoiser", IDC_STATIC, 7, 18, 203, 10
     LTEXT   "", IDC_DEVICE, 7, 32, 158, 10
     PUSHBUTTON "GPUs...", IDC_GPUS, 168, 30, 42, 12
@@ -43,30 +43,31 @@ BEGIN
     CONTROL "", IDC_TEX_SPIN, "SpinnerControl", 0x0, 171, 190, 7, 10
     CONTROL "Compress textures (4-8x less GPU memory)", IDC_TEXCOMP, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 7, 204, 203, 10
     CONTROL "Always render in buckets (less GPU memory)", IDC_BUCKETS, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 7, 220, 203, 10
-    LTEXT   "Exposure (stops, + = brighter):", IDC_STATIC, 7, 236, 130, 10
-    CONTROL "", IDC_EXPO_EDIT, "CustEdit", WS_TABSTOP, 140, 234, 30, 10
-    CONTROL "", IDC_EXPO_SPIN, "SpinnerControl", 0x0, 171, 234, 7, 10
-    CONTROL "Denoise, strength:", IDC_DENOISE, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 7, 250, 120, 10
-    CONTROL "", IDC_DN_EDIT, "CustEdit", WS_TABSTOP, 140, 248, 30, 10
-    CONTROL "", IDC_DN_SPIN, "SpinnerControl", 0x0, 171, 248, 7, 10
-    CONTROL "Depth of field (focus at target), f-stop:", IDC_DOF, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 7, 264, 132, 10
-    CONTROL "", IDC_FSTOP_EDIT, "CustEdit", WS_TABSTOP, 140, 264, 30, 10
-    CONTROL "", IDC_FSTOP_SPIN, "SpinnerControl", 0x0, 171, 264, 7, 10
-    LTEXT   "   Aperture blades (0 = round):", IDC_STATIC, 7, 278, 130, 10
-    CONTROL "", IDC_BLADES_EDIT, "CustEdit", WS_TABSTOP, 140, 278, 30, 10
-    CONTROL "", IDC_BLADES_SPIN, "SpinnerControl", 0x0, 171, 278, 7, 10
-    CONTROL "Motion blur, shutter (frames):", IDC_MBLUR, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 7, 292, 132, 10
-    CONTROL "", IDC_SHUTTER_EDIT, "CustEdit", WS_TABSTOP, 140, 292, 30, 10
-    CONTROL "", IDC_SHUTTER_SPIN, "SpinnerControl", 0x0, 171, 292, 7, 10
-    CONTROL "Clay render (grey material override)", IDC_CLAY, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 7, 306, 203, 10
-    LTEXT   "AO element distance (0 = auto):", IDC_STATIC, 7, 322, 130, 10
-    CONTROL "", IDC_AODIST_EDIT, "CustEdit", WS_TABSTOP, 140, 320, 30, 10
-    CONTROL "", IDC_AODIST_SPIN, "SpinnerControl", 0x0, 171, 320, 7, 10
-    PUSHBUTTON "Draft", IDC_PRESET_DRAFT, 7, 334, 42, 13
-    PUSHBUTTON "Preview", IDC_PRESET_PREVIEW, 52, 334, 42, 13
-    PUSHBUTTON "Final", IDC_PRESET_FINAL, 97, 334, 42, 13
-    PUSHBUTTON "Check scene", IDC_CHECK_SCENE, 150, 334, 60, 13
-    LTEXT   "Nothing rendered yet.", IDC_INFO, 7, 350, 203, 56
+    CONTROL "Continue a stopped render (same scene and view)", IDC_CONTINUE, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 7, 234, 203, 10
+    LTEXT   "Exposure (stops, + = brighter):", IDC_STATIC, 7, 250, 130, 10
+    CONTROL "", IDC_EXPO_EDIT, "CustEdit", WS_TABSTOP, 140, 248, 30, 10
+    CONTROL "", IDC_EXPO_SPIN, "SpinnerControl", 0x0, 171, 248, 7, 10
+    CONTROL "Denoise, strength:", IDC_DENOISE, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 7, 264, 120, 10
+    CONTROL "", IDC_DN_EDIT, "CustEdit", WS_TABSTOP, 140, 262, 30, 10
+    CONTROL "", IDC_DN_SPIN, "SpinnerControl", 0x0, 171, 262, 7, 10
+    CONTROL "Depth of field (focus at target), f-stop:", IDC_DOF, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 7, 278, 132, 10
+    CONTROL "", IDC_FSTOP_EDIT, "CustEdit", WS_TABSTOP, 140, 278, 30, 10
+    CONTROL "", IDC_FSTOP_SPIN, "SpinnerControl", 0x0, 171, 278, 7, 10
+    LTEXT   "   Aperture blades (0 = round):", IDC_STATIC, 7, 292, 130, 10
+    CONTROL "", IDC_BLADES_EDIT, "CustEdit", WS_TABSTOP, 140, 292, 30, 10
+    CONTROL "", IDC_BLADES_SPIN, "SpinnerControl", 0x0, 171, 292, 7, 10
+    CONTROL "Motion blur, shutter (frames):", IDC_MBLUR, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 7, 306, 132, 10
+    CONTROL "", IDC_SHUTTER_EDIT, "CustEdit", WS_TABSTOP, 140, 306, 30, 10
+    CONTROL "", IDC_SHUTTER_SPIN, "SpinnerControl", 0x0, 171, 306, 7, 10
+    CONTROL "Clay render (grey material override)", IDC_CLAY, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 7, 320, 203, 10
+    LTEXT   "AO element distance (0 = auto):", IDC_STATIC, 7, 336, 130, 10
+    CONTROL "", IDC_AODIST_EDIT, "CustEdit", WS_TABSTOP, 140, 334, 30, 10
+    CONTROL "", IDC_AODIST_SPIN, "SpinnerControl", 0x0, 171, 334, 7, 10
+    PUSHBUTTON "Draft", IDC_PRESET_DRAFT, 7, 348, 42, 13
+    PUSHBUTTON "Preview", IDC_PRESET_PREVIEW, 52, 348, 42, 13
+    PUSHBUTTON "Final", IDC_PRESET_FINAL, 97, 348, 42, 13
+    PUSHBUTTON "Check scene", IDC_CHECK_SCENE, 150, 348, 60, 13
+    LTEXT   "Nothing rendered yet.", IDC_INFO, 7, 364, 203, 56
 END
 
 IDD_REALISM_PANEL DIALOGEX 0, 0, 217, 262
@@ -143,7 +144,63 @@ BEGIN
     CONTROL "", IDC_R_CSEED_SPIN, "SpinnerControl", 0x0, 199, 244, 7, 10
 END
 
-IDD_PBR_PANEL DIALOGEX 0, 0, 217, 246
+IDD_MIXER_PANEL DIALOGEX 0, 0, 217, 264
+STYLE DS_SETFONT | WS_CHILD | WS_VISIBLE
+FONT 8, "MS Sans Serif"
+BEGIN
+    LTEXT   "Outlines", IDC_STATIC, 7, 6, 203, 10
+    CONTROL "Draw outlines, colour:", IDC_M_OUTL, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 12, 18, 92, 10
+    CONTROL "", IDC_M_OUTC, "ColorSwatch", 0x0, 108, 17, 30, 12
+    LTEXT   "Width (pixels):", IDC_STATIC, 12, 33, 58, 10
+    CONTROL "", IDC_M_OUTW_EDIT, "CustEdit", WS_TABSTOP, 70, 32, 34, 10
+    CONTROL "", IDC_M_OUTW_SPIN, "SpinnerControl", 0x0, 105, 32, 7, 10
+    LTEXT   "creases:", IDC_STATIC, 118, 33, 46, 10
+    CONTROL "", IDC_M_OUTA_EDIT, "CustEdit", WS_TABSTOP, 164, 32, 34, 10
+    CONTROL "", IDC_M_OUTA_SPIN, "SpinnerControl", 0x0, 199, 32, 7, 10
+    LTEXT   "Fire lights the scene, brightness:", IDC_STATIC, 12, 52, 112, 10
+    CONTROL "", IDC_M_FIRE_EDIT, "CustEdit", WS_TABSTOP, 130, 51, 40, 10
+    CONTROL "", IDC_M_FIRE_SPIN, "SpinnerControl", 0x0, 171, 51, 7, 10
+    LTEXT   "Light mixer", IDC_STATIC, 7, 70, 203, 10
+    CONTROL "Keep each light's share when rendering", IDC_M_MIX, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 12, 82, 200, 10
+    LTEXT   "", 1320, 12, 97, 112, 10
+    CONTROL "", 1330, "CustEdit", WS_TABSTOP, 130, 96, 40, 10
+    CONTROL "", 1340, "SpinnerControl", 0x0, 171, 96, 7, 10
+    LTEXT   "", 1321, 12, 110, 112, 10
+    CONTROL "", 1331, "CustEdit", WS_TABSTOP, 130, 109, 40, 10
+    CONTROL "", 1341, "SpinnerControl", 0x0, 171, 109, 7, 10
+    LTEXT   "", 1322, 12, 123, 112, 10
+    CONTROL "", 1332, "CustEdit", WS_TABSTOP, 130, 122, 40, 10
+    CONTROL "", 1342, "SpinnerControl", 0x0, 171, 122, 7, 10
+    LTEXT   "", 1323, 12, 136, 112, 10
+    CONTROL "", 1333, "CustEdit", WS_TABSTOP, 130, 135, 40, 10
+    CONTROL "", 1343, "SpinnerControl", 0x0, 171, 135, 7, 10
+    LTEXT   "", 1324, 12, 149, 112, 10
+    CONTROL "", 1334, "CustEdit", WS_TABSTOP, 130, 148, 40, 10
+    CONTROL "", 1344, "SpinnerControl", 0x0, 171, 148, 7, 10
+    LTEXT   "", 1325, 12, 162, 112, 10
+    CONTROL "", 1335, "CustEdit", WS_TABSTOP, 130, 161, 40, 10
+    CONTROL "", 1345, "SpinnerControl", 0x0, 171, 161, 7, 10
+    LTEXT   "", 1326, 12, 175, 112, 10
+    CONTROL "", 1336, "CustEdit", WS_TABSTOP, 130, 174, 40, 10
+    CONTROL "", 1346, "SpinnerControl", 0x0, 171, 174, 7, 10
+    LTEXT   "", 1327, 12, 188, 112, 10
+    CONTROL "", 1337, "CustEdit", WS_TABSTOP, 130, 187, 40, 10
+    CONTROL "", 1347, "SpinnerControl", 0x0, 171, 187, 7, 10
+    LTEXT   "", 1328, 12, 201, 112, 10
+    CONTROL "", 1338, "CustEdit", WS_TABSTOP, 130, 200, 40, 10
+    CONTROL "", 1348, "SpinnerControl", 0x0, 171, 200, 7, 10
+    PUSHBUTTON "Mix again", IDC_M_REMIX, 12, 216, 60, 13
+    PUSHBUTTON "Put into the lights", IDC_M_TOLIGHTS, 78, 216, 80, 13
+    LTEXT   "360 degree picture (0 off, 1 one picture, 2 both eyes)", IDC_STATIC, 7, 235, 203, 10
+    LTEXT   "Picture:", IDC_STATIC, 12, 248, 58, 10
+    CONTROL "", IDC_M_PANO_EDIT, "CustEdit", WS_TABSTOP, 70, 247, 34, 10
+    CONTROL "", IDC_M_PANO_SPIN, "SpinnerControl", 0x0, 105, 247, 7, 10
+    LTEXT   "eyes apart:", IDC_STATIC, 118, 248, 46, 10
+    CONTROL "", IDC_M_EYE_EDIT, "CustEdit", WS_TABSTOP, 164, 247, 34, 10
+    CONTROL "", IDC_M_EYE_SPIN, "SpinnerControl", 0x0, 199, 247, 7, 10
+END
+
+IDD_PBR_PANEL DIALOGEX 0, 0, 217, 294
 STYLE DS_SETFONT | WS_CHILD | WS_VISIBLE
 FONT 8, "MS Sans Serif"
 BEGIN
@@ -223,7 +280,23 @@ BEGIN
     LTEXT   "nest priority:", IDC_STATIC, 112, 213, 45, 10
     CONTROL "", IDC_PBR_PRIO_EDIT, "CustEdit", WS_TABSTOP, 158, 213, 32, 10
     CONTROL "", IDC_PBR_PRIO_SPIN, "SpinnerControl", 0x0, 191, 213, 7, 10
-    LTEXT   "Rendered by GPU Render; the Material Editor shows a preview.", IDC_STATIC, 7, 230, 203, 10
+    LTEXT   "Flakes:", IDC_STATIC, 7, 229, 45, 10
+    CONTROL "", IDC_PBR_FLAKES_EDIT, "CustEdit", WS_TABSTOP, 53, 229, 32, 10
+    CONTROL "", IDC_PBR_FLAKES_SPIN, "SpinnerControl", 0x0, 86, 229, 7, 10
+    LTEXT   "flake size:", IDC_STATIC, 112, 229, 45, 10
+    CONTROL "", IDC_PBR_FLAKESIZE_EDIT, "CustEdit", WS_TABSTOP, 158, 229, 32, 10
+    CONTROL "", IDC_PBR_FLAKESIZE_SPIN, "SpinnerControl", 0x0, 191, 229, 7, 10
+    LTEXT   "Film (nm):", IDC_STATIC, 7, 245, 45, 10
+    CONTROL "", IDC_PBR_FILM_EDIT, "CustEdit", WS_TABSTOP, 53, 245, 32, 10
+    CONTROL "", IDC_PBR_FILM_SPIN, "SpinnerControl", 0x0, 86, 245, 7, 10
+    LTEXT   "film varies:", IDC_STATIC, 112, 245, 45, 10
+    CONTROL "", IDC_PBR_FILMVARY_EDIT, "CustEdit", WS_TABSTOP, 158, 245, 32, 10
+    CONTROL "", IDC_PBR_FILMVARY_SPIN, "SpinnerControl", 0x0, 191, 245, 7, 10
+    LTEXT   "Hair:", IDC_STATIC, 7, 261, 45, 10
+    CONTROL "", IDC_PBR_HAIR_EDIT, "CustEdit", WS_TABSTOP, 53, 261, 32, 10
+    CONTROL "", IDC_PBR_HAIR_SPIN, "SpinnerControl", 0x0, 86, 261, 7, 10
+    LTEXT   "0 off, 1 soft, 2 realistic", IDC_STATIC, 112, 261, 98, 10
+    LTEXT   "Rendered by GPU Render; the Material Editor shows a preview.", IDC_STATIC, 7, 278, 203, 10
 END
 
 STRINGTABLE
@@ -262,4 +335,9 @@ BEGIN
     IDS_PBR_P_SSS       "Subsurface Distance"
     IDS_PBR_P_DISP      "Dispersion"
     IDS_PBR_P_PRIO      "Nesting Priority"
+    IDS_PBR_P_FLAKES    "Flakes"
+    IDS_PBR_P_FLAKESIZE "Flake Size"
+    IDS_PBR_P_FILM      "Film Thickness"
+    IDS_PBR_P_FILMVARY  "Film Variation"
+    IDS_PBR_P_HAIR      "Hair Shading"
 END

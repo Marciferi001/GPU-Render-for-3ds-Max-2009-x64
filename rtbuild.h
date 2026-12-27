@@ -53,6 +53,7 @@ struct RtSceneData
     RtVec3   ambient;
     RtVec3   background;
     RtCamera cam;
+    RtVec3   sceneMin, sceneMax;   // the scene's box (BuildBVH); min > max: empty
     float    eps;
     int      envMode;
     std::vector<float> envTexels;          // float RGB, envW x envH
@@ -75,6 +76,8 @@ struct RtSceneData
         exposure = rtV(1.0f, 1.0f, 1.0f);
         sunDisc = sunDiscDir = rtV(0.0f, 0.0f, 0.0f);
         sunDiscCos = 0.0f;
+        extra = lightGroups = fireLit = 0; velScale = 1.0f; inkWidth = 0.0f; inkCos = -1.0f;
+        inkColor = rtV(0.0f, 0.0f, 0.0f);
         giMaxBounces = 0; aerialDist = 0.0f;
         indirectClamp = 0.0f; sampler = 0;
         cloudCover = 0.0f; cloudBase = 1200.0f; cloudTop = 3000.0f; cloudSize = 1500.0f; cloudDensity = 0.02f; cloudMetres = 1.0f;
@@ -140,6 +143,30 @@ struct RtSceneData
     RtVec3 cloudOffset, cloudSunDir, cloudSunCol;
     std::vector<RtFog> fogs;       // Max Fog effects (at most RT_MAX_FOGS used)
 
+    // Voxel volumes (smoke, fire). AddVolume takes nx x ny x nz voxels of two
+    // bytes (density, heat; x fastest, z slowest); v holds the look and the
+    // world -> voxel transform, the rest of it is filled in.
+    std::vector<RtVolume> volumes;
+    std::vector<unsigned char> volData;
+    bool AddVolume(RtVolume v, const std::vector<unsigned char>& voxels, int nx, int ny, int nz);
+
+    // Many lights: builds the tree that picks them (RtScene::lightTree) when
+    // there are at least minLights; call once the lights are complete.
+    std::vector<RtLightNode> lightTree;
+    std::vector<int> lightDistant;
+    void BuildLightTree(int minLights = 512);
+
+    // Exclude / Include lists (RtScene::lightMask); 3.0 scene settings, as in RtScene.
+    std::vector<unsigned int> lightMask;
+    int    extra, lightGroups, fireLit;     // lightGroups: images of the light mixer (0 = off)
+    float  velScale, inkWidth, inkCos;
+    RtVec3 inkColor;
+
+    // Fire as light: up to eight lights per volume, and one per Fire Effect gizmo,
+    // that shine as brightly as the fire itself. mult: brightness; mixer: give them
+    // an image of their own in the light mixer. Returns how many were added.
+    int AddFireLights(float mult, bool mixer);
+
     // Places mesh 'mesh' with the object -> world transform o2w (3x4,
     // as rtXform) and its inverse w2o; 'object' indexes objects.
     void AddInstance(int mesh, const float* o2w, const float* w2o, int object, int tag = -1, int motion = -1);
@@ -147,6 +174,8 @@ struct RtSceneData
     // Motion blur: an instance's object -> world transforms (3x4, as
     // rtXform) at shutter open, middle and close. Returns the index to
     // pass to AddInstance.
+    std::vector<RtVec3> firePts;            // glowing spots of fire (AddFireLights)
+    std::vector<RtMatExtra> matExtra;       // (RtMaterial::extra - 1)
     std::vector<RtInstMotion> motions;
     int AddMotion(const float* o2wOpen, const float* o2wMid, const float* o2wClose);
     int motionBlur;               // random ray times in the shutter
@@ -157,9 +186,12 @@ struct RtSceneData
     std::vector<int>          tagGbuf;
     std::vector<unsigned int> tagWire;
     std::vector<int>          matGbuf;
-    int AddTag(int gbuf, unsigned int wire)
+    std::vector<void*>        tagNode;      // the object itself (INode*)
+    std::vector<std::string>  groupNames;   // light mixer: the light of each image
+    std::vector<void*>        groupNodes;   // ... (INode*, NULL: several, or fire)
+    int AddTag(int gbuf, unsigned int wire, void* node = 0)
     {
-        tagGbuf.push_back(gbuf); tagWire.push_back(wire);
+        tagGbuf.push_back(gbuf); tagWire.push_back(wire); tagNode.push_back(node);
         return (int)tagGbuf.size() - 1;
     }
 
@@ -178,5 +210,17 @@ struct RtSceneData
 // dropped. RtBvhCacheClear() frees it.
 extern bool gRtBvhCache;
 void RtBvhCacheClear();
+
+// Voxel files (.grv, written by the Blender script): "GRV1", int nx, ny, nz,
+// float box min xyz and max xyz (metres), then the voxels as in AddVolume.
+// Returns NULL, or what is wrong.
+const char* RtReadGrv(const char* path, std::vector<unsigned char>& voxels, int n[3], float box[6]);
+
+// Smoke from particles: n points (xyz each, any units) become voxels of side
+// 'voxel' (made larger if there would be more than maxVoxels). Each is a soft
+// ball of radius radii[i]; heat[i] (0..1, may be NULL) becomes the heat.
+// Out: the grid size and its lower corner. False: nothing to do.
+bool RtVoxelizePoints(const float* xyz, const float* radii, const float* heat, int n, float& voxel, int maxVoxels,
+                      std::vector<unsigned char>& voxels, int dim[3], float origin[3]);
 
 #endif

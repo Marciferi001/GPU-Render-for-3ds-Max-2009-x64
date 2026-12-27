@@ -64,6 +64,9 @@ call :step nvcc -ptx -m64 cuda\optix_programs.cu -o build\optix_programs.ptx -I"
 rem (not through :step, whose redirection would take the output)
 bin2c -c --padd 0 --type char --name grOptixPtx build\optix_programs.ptx > build\optix_programs_ptx.h 2>> "%LOG%" || goto fail
 
+call :step nvcc -ptx -m64 cuda\optix_path.cu -o build\optix_path.ptx -I. -Icuda -I"%OPTIX_SDK%\include" -arch=compute_75 -use_fast_math || goto fail
+bin2c -c --padd 0 --type char --name grOptixPathPtx build\optix_path.ptx > build\optix_path_ptx.h 2>> "%LOG%" || goto fail
+
 rem The kernels: native code for Turing (sm_75) to Blackwell; compute_120 PTX for newer.
 call :step nvcc -O3 -m64 --shared -DGR_OPTIX -o build\gpurender_optix.dll cuda\gpukernel.cu -I. -Icuda -I"%OPTIX_SDK%\include" -gencode arch=compute_75,code=sm_75 -gencode arch=compute_80,code=sm_80 -gencode arch=compute_86,code=sm_86 -gencode arch=compute_89,code=sm_89 -gencode arch=compute_90,code=sm_90 -gencode arch=compute_100,code=sm_100 -gencode arch=compute_120,code=sm_120 -gencode arch=compute_120,code=compute_120 -cudart static -use_fast_math -Xcompiler "/MT /O2 /EHsc" -ladvapi32 -lcfgmgr32 || goto fail
 

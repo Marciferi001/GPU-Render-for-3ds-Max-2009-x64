@@ -11,7 +11,7 @@
 #include <stddef.h>
 #include "rtcore.h"
 
-#define GRC_API_VERSION 36  // 36: RtScene indirectClamp, sampler, clouds, RtMaterial::priority; 35: RtScene GI roulette / aerial / medium, RtMaterial sheen, coat, SSS, dispersion; 34: RtScene sun disc, RtMaterial::noShadow; 33: GrcDeviceInfo PCI address, grcLayout, several back-end DLLs; 32: GrcOptions::nextBand (plugin's work queue); 31: GrcOptions::deviceMask; 30: caustics (RtScene::photons); 29: wavefront, lightPicks, compact BVH / normals
+#define GRC_API_VERSION 40  // 40: RtScene::fogs as an array, firePts; 39: RtMatExtra (RtMaterial::extra), 360 degree camera; 38: materials made of two, Matte/Shadow, wire, light lists / projectors / motion, RtScene::numAov, outlines; 37: voxel volumes, light tree, GrcOptions::state, GrcRenderStats::level; 36: RtScene indirectClamp, sampler, clouds, RtMaterial::priority; 35: RtScene GI roulette / aerial / medium, RtMaterial sheen, coat, SSS, dispersion; 34: RtScene sun disc, RtMaterial::noShadow; 33: GrcDeviceInfo PCI address, grcLayout, several back-end DLLs; 32: GrcOptions::nextBand (plugin's work queue); 31: GrcOptions::deviceMask; 30: caustics (RtScene::photons); 29: wavefront, lightPicks, compact BVH / normals
 // The back ends (one per CUDA toolkit), oldest first; the plugin loads every
 // one it finds next to itself and gives each GPU to the newest with native
 // code for it. ccMin..ccMax = compute capabilities (x 10) with native code.
@@ -49,6 +49,7 @@ struct GrcRenderStats
     int    optix;           // GPUs whose hit search ran on OptiX (RT cores; gpurender_optix.dll)
     int    optixFailed;     // GPUs where OptiX couldn't start (err says why); they used CUDA
     int    gpuReset;        // GPUs that an earlier failed render had left unusable, reset first
+    int    level;           // the program used: 0 full, 1 without the 2.1+ features, 2 simple (rtSceneLevel)
 };
 
 // Render options.
@@ -57,11 +58,23 @@ struct GrcRenderStats
 // left. Called from the back end's worker threads, so it must be thread-safe.
 typedef int (__cdecl *GrcNextBandFn)(void* user, int* y0, int* y1);
 
+// The state of a whole-frame render, to stop it and go on later: per pixel, in
+// image order. count: samples taken, or -1 - samples for a finished pixel.
+struct GrcState
+{
+    float* accum;           // rgba sums, width*height*4
+    float* lumSq;           // sums of squared brightness
+    int*   count;
+    float* aov;             // render element sums (RtScene::numAov*3 a pixel), or NULL
+    int    loaded;          // in: 1 = go on from these, 0 = start new
+    int    saved;           // out: 1 = filled (also after a stop); 0 = not possible (buckets)
+};
+
 struct GrcOptions
 {
     int    bucketMode;      // 0 = automatic (by memory), 1 = always buckets
     int    bucketRows;      // rows per band in bucket mode (0 = automatic)
-    float* aov;             // render elements out: width*height*RT_AOV_COUNT*3 floats
+    float* aov;             // render elements out: width*height*RtScene::numAov*3 floats
                             // (rtcore.h RT_AOV_*), averaged per pixel; NULL = none
     float  timeLimit;       // seconds of tracing, then every pixel stops (0 = no limit)
     int    wavefront;       // 1 = wavefront mode (small kernels per ray stage), 0 = one kernel
@@ -69,6 +82,7 @@ struct GrcOptions
     GrcNextBandFn nextBand; // not NULL: render only the bands this returns (bands of at most
     void*  bandUser;        // bucketRows rows, which must be set), writing just their rows of
                             // rgba and aov; other back ends render the rest at the same time
+    GrcState* state;        // not NULL: go on from / keep the state of the render (one back end only)
 };
 typedef int (__cdecl *GrcProgressFn)(void* user, const float* rgba, const unsigned char* rowDone, int rowsDone);
 
@@ -96,7 +110,7 @@ typedef int  (__cdecl *GrcDenoiseFn)(float* rgba, const float* normal, const flo
 // The sizes of the structs that cross the boundary, as this compiler lays
 // them out: the plugin (VS2005) refuses a DLL (VS2015 .. VS2022) that
 // disagrees, instead of crashing on a mismatched scene.
-#define GRC_LAYOUT_COUNT 18
+#define GRC_LAYOUT_COUNT 21
 inline void grcLayoutSizes(unsigned* s)
 {
     s[0] = sizeof(RtScene);      s[1] = sizeof(RtTri);       s[2] = sizeof(RtTriShade);
@@ -105,6 +119,7 @@ inline void grcLayoutSizes(unsigned* s)
     s[9] = sizeof(RtInstMotion); s[10] = sizeof(RtTexture);  s[11] = sizeof(RtPhoton);
     s[12] = sizeof(RtProcOp);    s[13] = sizeof(RtObject);   s[14] = sizeof(RtFog);
     s[15] = sizeof(GrcOptions);  s[16] = sizeof(GrcDeviceInfo); s[17] = sizeof(GrcRenderStats);
+    s[18] = sizeof(RtVolume);    s[19] = sizeof(RtLightNode); s[20] = sizeof(RtMatExtra);
 }
 // Fills out[0..n) with the DLL's sizes; returns GRC_LAYOUT_COUNT.
 typedef int  (__cdecl *GrcLayoutFn)(unsigned* out, int n);

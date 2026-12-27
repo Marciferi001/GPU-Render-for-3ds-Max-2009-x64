@@ -88,7 +88,8 @@
         -- 16 x 16 waves span swell down to short chop; not bigger than the mesh.
         if patch <= 0 do patch = amin size (40.0 * (wind * unitsPerMetre) ^ 2 / (9.81 * unitsPerMetre))
         -- Shortest wave: 4 mesh cells (shorter ones the mesh can't show).
-        local waves = grOceanWaves patch:patch wind:wind windDir:windDir unitsPerMetre:unitsPerMetre \
+        local waves = if wind < 0.05 then #() else   -- no wind: a flat sea
+                                    grOceanWaves patch:patch wind:wind windDir:windDir unitsPerMetre:unitsPerMetre \
                                    grid:grid rseed:rseed height:height shortest:(4.0 * size / segs)
         local p = plane length:size width:size lengthsegs:segs widthsegs:segs name:(uniqueName name)
         convertToMesh p

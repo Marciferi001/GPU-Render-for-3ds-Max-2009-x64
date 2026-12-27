@@ -39,6 +39,26 @@
 
 #include "../grc_api.h"
 
+// The tracing code again without the features most scenes don't use (see
+// RT_LEVEL in rtcore.h): AdaptivePass<rt1::RtScene> and <rt2::RtScene> are
+// smaller, faster programs. Their RtScene has the same layout as ours.
+#define RT_NO_INCLUDES
+namespace rt1 {
+#undef RTCORE_H
+#undef RT_LEVEL
+#define RT_LEVEL 1
+#include "../rtcore.h"
+}
+namespace rt2 {
+#undef RTCORE_H
+#undef RT_LEVEL
+#define RT_LEVEL 2
+#include "../rtcore.h"
+}
+#undef RT_LEVEL
+#define RT_LEVEL 0
+static_assert(sizeof(rt1::RtScene) == sizeof(RtScene) && sizeof(rt2::RtScene) == sizeof(RtScene), "RtScene layout");
+
 #define GRC_EXPORT extern "C" __declspec(dllexport)
 
 static const int kStripRows = 16;
@@ -46,64 +66,13 @@ static const int kStripRows = 16;
 //---------------------------------------------------------------------
 // Kernel: one adaptive pass over a segment of a device's rows.
 //---------------------------------------------------------------------
-struct PassParams
-{
-    int width, aa, total, chunk, minSamples;
-    float threshold;              // 0 = no adaptive stopping
-    int r0, nrows;                // segment, in the device's own row numbering
-    const int* rowMap;            // own row -> image row
-    float* accum;                 // per pixel rgba sums
-    float* aov;                   // per pixel render element sums (RT_AOV_COUNT x rgb), or NULL
-    float* lumSq;                 // per pixel sum of squared luminance
-    int* count;                   // per pixel samples taken
-    unsigned char* done;          // per pixel finished flag
-    int* activeCounter;           // pixels that took samples in this launch
-    int* stillActive;             // pixels not finished after this launch
-};
+#include "pass.h"
 
+template <class Scene>
 __global__ void __launch_bounds__(128)
-AdaptivePass(RtScene s, PassParams p)
+AdaptivePass(Scene s, PassParams p)
 {
-    int x = blockIdx.x * blockDim.x + threadIdx.x;
-    int r = blockIdx.y * blockDim.y + threadIdx.y;
-    if (x >= p.width || r >= p.nrows) return;
-    int li = p.r0 + r;
-    size_t idx = (size_t)li * p.width + x;
-    if (p.done[idx]) return;
-
-    int y = p.rowMap[li];
-    int n = p.count[idx];
-    int e = n + p.chunk < p.total ? n + p.chunk : p.total;
-    float* acc = p.accum + idx * 4;
-    float a0 = acc[0], a1 = acc[1], a2 = acc[2], a3 = acc[3];
-    float sq = p.lumSq[idx];
-
-    float* aovSum = p.aov ? p.aov + idx * (RT_AOV_COUNT * 3) : 0;
-    for (int k = n; k < e; k++)
-    {
-        float sm[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-        rtRenderSamples(s, x, y, p.aa, k, k + 1, sm, aovSum);
-        a0 += sm[0]; a1 += sm[1]; a2 += sm[2]; a3 += sm[3];
-        float l = 0.3f * sm[0] + 0.59f * sm[1] + 0.11f * sm[2];
-        sq += l * l;
-    }
-    atomicAdd(p.activeCounter, 1);
-    acc[0] = a0; acc[1] = a1; acc[2] = a2; acc[3] = a3;
-    p.lumSq[idx] = sq;
-    p.count[idx] = e;
-
-    bool finished = e >= p.total;
-    if (!finished && p.threshold > 0.0f && e >= p.minSamples)
-    {
-        // Standard error of the pixel's mean brightness.
-        float inv = 1.0f / e;
-        float mean = (0.3f * a0 + 0.59f * a1 + 0.11f * a2) * inv;
-        float var = sq * inv - mean * mean;
-        float se = sqrtf((var > 0.0f ? var : 0.0f) * inv);
-        finished = se <= p.threshold * (mean > 0.05f ? mean : 0.05f);
-    }
-    if (e >= p.total) p.done[idx] = 1;
-    else if (finished) p.done[idx] = 2;           // clean; TileResolve decides
+    grPassPixel(s, p, blockIdx.x * blockDim.x + threadIdx.x, blockIdx.y * blockDim.y + threadIdx.y);
 }
 
 // After a pass: an 8 x 8 tile of the device's rows stops only when every
@@ -157,7 +126,7 @@ struct WfBuffers
     RtHit* hit;          // per ray of the current queue; tri = -1: missed
     int* counts;         // [0], [1]: queue sizes (may run past cap: rays beyond it are dropped)
     float* slotRes;      // per slot: r, g, b, background seen (escaped)
-    float* slotAov;      // per slot: kAovFloats, or NULL
+    float* slotAov;      // per slot: numAov x rgb, or NULL
     int maxSlots, cap;
     struct GrOptix* optix;   // OptiX DLL: the hit search on the RT cores, else NULL
 };
@@ -198,7 +167,7 @@ __global__ void WfGen(RtScene s, PassParams p, WfBuffers w, int k)
     float* res = w.slotRes + (size_t)slot * 4;
     res[0] = res[1] = res[2] = res[3] = 0.0f;
     if (w.slotAov)
-        for (int q = 0; q < RT_AOV_COUNT * 3; q++) w.slotAov[(size_t)slot * RT_AOV_COUNT * 3 + q] = 0.0f;
+        for (int q = 0; q < s.numAov * 3; q++) w.slotAov[(size_t)slot * s.numAov * 3 + q] = 0.0f;
     if (p.done[idx]) return;
     int n = p.count[idx] + k;
     if (n >= p.total) return;
@@ -210,14 +179,7 @@ __global__ void WfGen(RtScene s, PassParams p, WfBuffers w, int k)
     int i = atomicAdd(&w.counts[0], 1);
     if (i >= w.cap) return;
     WfRay& ray = w.q[0][i];
-    RtRayTask& t = ray.t;
-    t.o = o; t.d = d; t.weight = rtV(1.0f, 1.0f, 1.0f);
-    t.travelled = 0.0f; t.pdfDiffuse = 0.0f;
-    t.depth = 0; t.giDepth = 0; t.layers = 0; t.primary = 1;
-    t.sigma = rtV(0.0f, 0.0f, 0.0f);
-    t.cat = -1; t.litInv = t.sigma;
-    t.chan = -1; t.sss = 0.0f; t.sssAlbedo = t.sigma;
-    t.sample = (short)n; rtInsideClear(t.inside);
+    rtFirstTask(ray.t, o, d, n);
     ray.slot = slot; ray.rng = rtHash(seed); ray.sx = sx; ray.sy = sy; ray.time = time;
 }
 
@@ -241,9 +203,9 @@ WfShade(RtScene s, WfBuffers w, int cur, int n)
     RtHit h = w.hit[i];
     RtVec3 result = rtV(0.0f, 0.0f, 0.0f);
     float escaped = 0.0f;
-    RtVec3 av[RT_AOV_COUNT];
+    RtVec3 av[RT_AOV_MAX];
     if (w.slotAov)
-        for (int q = 0; q < RT_AOV_COUNT; q++) av[q] = result;
+        for (int q = 0; q < s.numAov; q++) av[q] = result;
     WfSink sink;
     sink.q = w.q[cur ^ 1]; sink.count = &w.counts[cur ^ 1]; sink.cap = w.cap;
     sink.slot = r.slot; sink.n = 0; sink.sx = r.sx; sink.sy = r.sy; sink.time = r.time; sink.rngBase = r.rng;
@@ -257,8 +219,8 @@ WfShade(RtScene s, WfBuffers w, int cur, int n)
     if (escaped != 0.0f) atomicAdd(&res[3], escaped);
     if (w.slotAov)
     {
-        float* sa = w.slotAov + (size_t)r.slot * RT_AOV_COUNT * 3;
-        for (int q = 0; q < RT_AOV_COUNT; q++)
+        float* sa = w.slotAov + (size_t)r.slot * s.numAov * 3;
+        for (int q = 0; q < s.numAov; q++)
         {
             if (av[q].x != 0.0f) atomicAdd(&sa[q * 3 + 0], av[q].x);
             if (av[q].y != 0.0f) atomicAdd(&sa[q * 3 + 1], av[q].y);
@@ -276,13 +238,13 @@ __global__ void WfFinish(RtScene s, PassParams p, WfBuffers w, int k)
     if (p.done[idx] || p.count[idx] + k >= p.total) return;
     int slot = r * p.width + x;
     const float* res = w.slotRes + (size_t)slot * 4;
-    RtVec3 av[RT_AOV_COUNT];
+    RtVec3 av[RT_AOV_MAX];
     float* aovSum = 0;
     if (p.aov && w.slotAov)
     {
-        const float* sa = w.slotAov + (size_t)slot * RT_AOV_COUNT * 3;
-        for (int q = 0; q < RT_AOV_COUNT; q++) av[q] = rtV(sa[q * 3], sa[q * 3 + 1], sa[q * 3 + 2]);
-        aovSum = p.aov + idx * (RT_AOV_COUNT * 3);
+        const float* sa = w.slotAov + (size_t)slot * s.numAov * 3;
+        for (int q = 0; q < s.numAov; q++) av[q] = rtV(sa[q * 3], sa[q * 3 + 1], sa[q * 3 + 2]);
+        aovSum = p.aov + idx * (s.numAov * 3);
     }
     float sm[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
     rtAddSample(s, rtV(res[0], res[1], res[2]), rtClamp01(1.0f - res[3]), av, sm, aovSum);
@@ -375,6 +337,9 @@ struct DeviceScene
             && Upload(h.instances, h.numInstances, scene.instances)
             && Upload(h.tlas, h.numTlas, scene.tlas)
             && Upload(h.motions, h.numMotions, scene.motions)
+            && Upload(h.matExtra, h.numMatExtra, scene.matExtra)
+            && Upload(h.fogs, h.numFogs, scene.fogs)
+            && Upload(h.firePts, h.numFirePts, scene.firePts)
             && Upload(h.deformTris, h.numDeformTris, scene.deformTris)
             && Upload(h.emitTris, h.numEmit, scene.emitTris)
             && Upload(h.emitCdf, h.numEmit > 0 ? (size_t)h.numEmit + 1 : 0, scene.emitCdf)
@@ -386,7 +351,12 @@ struct DeviceScene
             && Upload(h.envConditional, h.envCdfW > 0 ? (size_t)h.envCdfH * (h.envCdfW + 1) : 0,
                       scene.envConditional)
             && Upload(h.photons, h.numPhotons, scene.photons)
-            && Upload(h.photonCells, h.numPhotons > 0 ? (size_t)h.photonTable + 1 : 0, scene.photonCells);
+            && Upload(h.photonCells, h.numPhotons > 0 ? (size_t)h.photonTable + 1 : 0, scene.photonCells)
+            && Upload(h.volumes, h.numVolumes, scene.volumes)
+            && Upload(h.volData, h.numVolData, scene.volData)
+            && Upload(h.lightTree, h.numLightTree, scene.lightTree)
+            && Upload(h.lightDistant, h.numLightDistant, scene.lightDistant)
+            && Upload(h.lightMask, h.numLightMask, scene.lightMask);
     }
 };
 
@@ -397,6 +367,7 @@ struct Snapshot
     std::vector<float> accum;         // rgba sums
     std::vector<float> aov;           // render element sums (final snapshots only)
     std::vector<int> count;           // samples per pixel
+    std::vector<float> lumSq;         // GrcState: the rest of the state (final snapshots)
     bool final;                       // last snapshot of these rows
 };
 
@@ -423,6 +394,7 @@ struct DeviceShare
         pending.back().accum.swap(s.accum);
         pending.back().count.swap(s.count);
         pending.back().aov.swap(s.aov);
+        pending.back().lumSq.swap(s.lumSq);
         pending.back().final = s.final;
     }
 };
@@ -437,8 +409,10 @@ struct Job
     float timeLimit;              // seconds, 0 = none
     Clock::time_point start;
     std::atomic<bool> timedOut;
-    float* aovOut;                // render elements (width*height*RT_AOV_COUNT*3), or NULL
+    float* aovOut;                // render elements (width*height*numAov*3), or NULL
     bool wavefront;               // GrcOptions::wavefront
+    GrcState* state;              // stop and go on later, or NULL
+    int level;                    // the program: 0 full, 1, 2 (rtSceneLevel)
     int devices;
     std::vector<int> devIds;       // CUDA device of each worker (the selected ones)
     std::vector<DeviceShare*> shares;
@@ -486,7 +460,6 @@ static bool DevAlloc(std::vector<void*>& allocs, T*& p, size_t count)
 // Device memory per pixel of frame buffer: accum (16) + lumSq (4) + count (4) + done (1),
 // plus the render elements when they are wanted.
 static const size_t kBytesPerPixel = 25;
-static const size_t kAovFloats = RT_AOV_COUNT * 3;
 
 // Bytes the scene takes on a device.
 static size_t SceneBytes(const RtScene& h)
@@ -501,12 +474,16 @@ static size_t SceneBytes(const RtScene& h)
     b += (size_t)h.numProcOps * sizeof(RtProcOp) + (size_t)h.numObjects * sizeof(RtObject);
     b += (size_t)h.numInstances * sizeof(RtInstance) + (size_t)h.numTlas * sizeof(RtCNode);
     b += (size_t)h.numMotions * sizeof(RtInstMotion);
+    b += (size_t)h.numMatExtra * sizeof(RtMatExtra);
+    b += (size_t)h.numFogs * sizeof(RtFog) + (size_t)h.numFirePts * sizeof(RtVec3);
     b += (size_t)h.numDeformTris * sizeof(RtTri);
     b += (size_t)h.numEmit * (sizeof(int) + sizeof(float)) + (size_t)h.numIesData * sizeof(float);
     b += (size_t)h.numTextures * sizeof(RtTexture);
     b += (size_t)h.numTexels * sizeof(unsigned int);
     if (h.envTexels) b += (size_t)h.envW * h.envH * 3 * sizeof(float);
     if (h.numPhotons > 0) b += (size_t)h.numPhotons * sizeof(RtPhoton) + ((size_t)h.photonTable + 1) * sizeof(int);
+    b += (size_t)h.numVolumes * sizeof(RtVolume) + (size_t)h.numVolData;
+    b += (size_t)h.numLightTree * sizeof(RtLightNode) + (size_t)h.numLightDistant * sizeof(int) + (size_t)h.numLightMask * sizeof(int);
     if (h.envCdfW > 0) b += ((size_t)h.envCdfH + 1 + (size_t)h.envCdfH * (h.envCdfW + 1)) * sizeof(float);
     return b;
 }
@@ -517,6 +494,7 @@ struct FrameBuffers
     int* dRowMap; float* dAccum; float* dLumSq; int* dCount; unsigned char* dDone; int* dCounters;
     float* dAov;                  // NULL without render elements
     WfBuffers* wf;                // wavefront mode, else NULL
+    struct GrOptix* path;         // OptiX DLL: the whole path tracer on the RT cores, else NULL
 };
 
 // One segment's pass in wavefront mode (see WfGen).
@@ -591,6 +569,7 @@ static dim3 TunedBlock(int devId)
 static bool RenderRows(Job* job, int device, DeviceScene& ds, FrameBuffers& fb,
                        const std::vector<int>& rows, double& rate)
 {
+    const size_t kAovFloats = (size_t)job->scene->numAov * 3;     // per pixel
     DeviceShare& share = *job->shares[device];
     const int width = job->width;
     const int nOwned = (int)rows.size();
@@ -603,6 +582,33 @@ static bool RenderRows(Job* job, int device, DeviceScene& ds, FrameBuffers& fb,
     cudaMemset(fb.dCount, 0, nPix * sizeof(int));
     cudaMemset(fb.dDone, 0, nPix);
     if (fb.dAov) cudaMemset(fb.dAov, 0, nPix * kAovFloats * sizeof(float));
+    if (job->state && job->state->loaded)
+    {
+        // Go on from an earlier, stopped render.
+        const GrcState& st = *job->state;
+        std::vector<float> a(nPix * 4), l(nPix), av(fb.dAov ? nPix * kAovFloats : 0);
+        std::vector<int> c(nPix);
+        std::vector<unsigned char> dn(nPix);
+        for (int r = 0; r < nOwned; r++)
+        {
+            size_t src = (size_t)rows[r] * width, dst = (size_t)r * width;
+            memcpy(&a[dst * 4], st.accum + src * 4, width * 4 * sizeof(float));
+            memcpy(&l[dst], st.lumSq + src, width * sizeof(float));
+            if (fb.dAov) memcpy(&av[dst * kAovFloats], st.aov + src * kAovFloats, width * kAovFloats * sizeof(float));
+            for (int x = 0; x < width; x++)
+            {
+                int k = st.count[src + x];
+                dn[dst + x] = k < 0 ? 1 : 0;
+                c[dst + x] = k < 0 ? -1 - k : k;
+            }
+        }
+        e = cudaMemcpy(fb.dAccum, &a[0], nPix * 4 * sizeof(float), cudaMemcpyHostToDevice);
+        if (e == cudaSuccess) e = cudaMemcpy(fb.dLumSq, &l[0], nPix * sizeof(float), cudaMemcpyHostToDevice);
+        if (e == cudaSuccess) e = cudaMemcpy(fb.dCount, &c[0], nPix * sizeof(int), cudaMemcpyHostToDevice);
+        if (e == cudaSuccess) e = cudaMemcpy(fb.dDone, &dn[0], nPix, cudaMemcpyHostToDevice);
+        if (e == cudaSuccess && fb.dAov) e = cudaMemcpy(fb.dAov, &av[0], nPix * kAovFloats * sizeof(float), cudaMemcpyHostToDevice);
+        if (e != cudaSuccess) { job->Fail(device, "uploading the saved render", e); return false; }
+    }
 
     PassParams p;
     p.width = width; p.aa = job->aa; p.total = job->total;
@@ -636,7 +642,8 @@ static bool RenderRows(Job* job, int device, DeviceScene& ds, FrameBuffers& fb,
     double lastMs = 0.0;             // ... how long it took
     int prevRows = 1;                // ... and its rows
 
-    while (!job->abort && !finished)
+    // (With a state to keep, a stop still goes through once to save it.)
+    while (!finished && (!job->abort || (job->state && job->error.empty())))
     {
         // One pass over all rows, in segments of about targetMs.
         int counters[2] = { 0, 0 };
@@ -675,9 +682,14 @@ static bool RenderRows(Job* job, int device, DeviceScene& ds, FrameBuffers& fb,
             dim3 grid((width + block.x - 1) / block.x, (nrows + block.y - 1) / block.y);
             Clock::time_point t0 = Clock::now();
             if (fb.wf) e = WavefrontPass(ds, p, *fb.wf, grid, block);
+#ifdef GR_OPTIX
+            else if (fb.path) e = fb.path->Path(p, job->level);
+#endif
             else
             {
-                AdaptivePass<<<grid, block>>>(ds.scene, p);
+                if (job->level >= 2) AdaptivePass<rt2::RtScene><<<grid, block>>>(*(const rt2::RtScene*)&ds.scene, p);
+                else if (job->level == 1) AdaptivePass<rt1::RtScene><<<grid, block>>>(*(const rt1::RtScene*)&ds.scene, p);
+                else AdaptivePass<RtScene><<<grid, block>>>(ds.scene, p);
                 e = cudaGetLastError();
             }
             if (e == cudaSuccess) e = cudaDeviceSynchronize();
@@ -695,7 +707,9 @@ static bool RenderRows(Job* job, int device, DeviceScene& ds, FrameBuffers& fb,
             lastMs = ms;
             r0 += nrows;
         }
-        if (job->abort) return false;
+        // Stopped: only a render that may go on later still needs its state.
+        const bool stopping = job->abort;
+        if (stopping && (!job->state || !job->error.empty())) return false;
         {
             dim3 tb(16, 8);
             dim3 tg(((width + 7) / 8 + tb.x - 1) / tb.x, ((nOwned + 7) / 8 + tb.y - 1) / tb.y);
@@ -705,7 +719,7 @@ static bool RenderRows(Job* job, int device, DeviceScene& ds, FrameBuffers& fb,
             if (e != cudaSuccess) { job->Fail(device, "rendering", e); return false; }
         }
         cudaMemcpy(&counters[1], fb.dCounters + 1, sizeof(int), cudaMemcpyDeviceToHost);
-        finished = counters[1] == 0;
+        finished = counters[1] == 0 || stopping;
         if (!finished && job->timeLimit > 0.0f
             && std::chrono::duration<double>(Clock::now() - job->start).count() > job->timeLimit)
         {
@@ -732,12 +746,21 @@ static bool RenderRows(Job* job, int device, DeviceScene& ds, FrameBuffers& fb,
                 snap.aov.resize(nPix * kAovFloats);
                 e = cudaMemcpy(&snap.aov[0], fb.dAov, nPix * kAovFloats * sizeof(float), cudaMemcpyDeviceToHost);
             }
+            snap.lumSq.clear();
+            if (e == cudaSuccess && finished && job->state)
+            {
+                snap.lumSq.resize(nPix);
+                e = cudaMemcpy(&snap.lumSq[0], fb.dLumSq, nPix * sizeof(float), cudaMemcpyDeviceToHost);
+                for (size_t i = 0; i < nPix; i++)
+                    if (hDone[i]) snap.count[i] = -1 - snap.count[i];       // (as GrcState::count)
+            }
             if (e != cudaSuccess) { job->Fail(device, "reading back the image", e); return false; }
             long long done = 0, taken = 0;
             for (size_t i = 0; i < nPix; i++)
             {
-                done += hDone[i] ? job->total : snap.count[i];
-                taken += snap.count[i];
+                int k = snap.count[i] < 0 ? -1 - snap.count[i] : snap.count[i];
+                done += hDone[i] ? job->total : k;
+                taken += k;
             }
             snap.final = finished;
             {
@@ -759,6 +782,7 @@ static bool RenderRows(Job* job, int device, DeviceScene& ds, FrameBuffers& fb,
 // One host thread per device.
 void DeviceWorker(Job* job, int device)
 {
+    const size_t kAovFloats = (size_t)job->scene->numAov * 3;     // per pixel
     DeviceShare& share = *job->shares[device];
     struct Done { DeviceShare& s; ~Done() { std::lock_guard<std::mutex> l(s.lock); s.finished = true; } } done = { share };
 
@@ -767,7 +791,9 @@ void DeviceWorker(Job* job, int device)
 
     // The kernel spills registers to local memory; on Fermi that is
     // cached in L1, so give L1 the larger share (48 KB).
-    cudaFuncSetCacheConfig(AdaptivePass, cudaFuncCachePreferL1);
+    cudaFuncSetCacheConfig(AdaptivePass<RtScene>, cudaFuncCachePreferL1);
+    cudaFuncSetCacheConfig(AdaptivePass<rt1::RtScene>, cudaFuncCachePreferL1);
+    cudaFuncSetCacheConfig(AdaptivePass<rt2::RtScene>, cudaFuncCachePreferL1);
     cudaFuncSetCacheConfig(WfExtend, cudaFuncCachePreferL1);
     cudaFuncSetCacheConfig(WfShade, cudaFuncCachePreferL1);
     // The ambient-occlusion map traces shadow rays from inside map
@@ -796,6 +822,7 @@ void DeviceWorker(Job* job, int device)
         return;
     }
     fb.wf = NULL;
+    fb.path = NULL;
     WfBuffers wfb;
     if (job->wavefront)
     {
@@ -819,9 +846,15 @@ void DeviceWorker(Job* job, int device)
     }
 #ifdef GR_OPTIX
     GrOptix optix;                   // after the buffers: destroyed first
-    if (fb.wf)
     {
-        if (optix.Init(*job->scene)) { wfb.optix = &optix; job->optixUsed++; }
+        // (GR_OPTIX_OFF=1 in the environment: the CUDA programs, to compare.)
+        char off[4] = { 0 };
+        const bool use = GetEnvironmentVariableA("GR_OPTIX_OFF", off, sizeof(off)) == 0 || off[0] != '1';
+        if (use && optix.Init(*job->scene) && (fb.wf || optix.InitPath(ds.scene, *job->scene)))
+        {
+            if (fb.wf) wfb.optix = &optix; else fb.path = &optix;
+            job->optixUsed++;
+        }
         else if (!optix.error.empty())
         {
             job->optixFailed++;
@@ -931,7 +964,17 @@ GRC_EXPORT int __cdecl grcRender(const RtScene* scene, int width, int height, in
     job.timedOut = false;
     job.aovOut = options ? options->aov : NULL;
     job.wavefront = options && options->wavefront != 0;
+    // The smallest program that can draw this scene (GR_LEVEL=0..2 in the
+    // environment asks for a bigger one, to compare).
+    job.level = rtSceneLevel(*scene, job.aovOut != NULL);
+    char lv[8] = { 0 };
+    if (GetEnvironmentVariableA("GR_LEVEL", lv, sizeof(lv)) > 0 && lv[0] >= '0' && lv[0] <= '2' && lv[0] - '0' < job.level)
+        job.level = lv[0] - '0';
+    if (stats) stats->level = job.wavefront ? 0 : job.level;
+    job.state = options ? options->state : NULL;
+    if (job.state) job.state->saved = 0;
     job.optixUsed = 0; job.optixFailed = 0;
+    const size_t kAovFloats = (size_t)scene->numAov * 3;
     const size_t bytesPerPixel = kBytesPerPixel + (job.aovOut ? kAovFloats * sizeof(float) : 0);
     // The selected devices (GrcOptions::deviceMask; 0 = all).
     unsigned mask = options ? options->deviceMask : 0u;
@@ -1021,6 +1064,15 @@ GRC_EXPORT int __cdecl grcRender(const RtScene* scene, int width, int height, in
 
     int mode = options ? options->bucketMode : 0;
     job.buckets = mode == 1 || progressiveBytes > avail || job.bandFn != NULL;
+    if (job.buckets)
+    {
+        if (job.state && job.state->loaded)
+        {
+            if (err && errLen > 0) _snprintf(err, errLen, "The saved render cannot go on: this one needs buckets.");
+            return GRC_ERROR;
+        }
+        job.state = NULL;
+    }
     if (job.bandFn)
     {
         // The plugin's queue: its band height, which must fit.
@@ -1080,6 +1132,7 @@ GRC_EXPORT int __cdecl grcRender(const RtScene* scene, int width, int height, in
     Clock::time_point lastCompose = Clock::now();
     bool aborted = false;
     long long samplesDone = 0;
+    int stateRows = 0;               // rows whose state has come back
     for (;;)
     {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -1096,7 +1149,7 @@ GRC_EXPORT int __cdecl grcRender(const RtScene* scene, int width, int height, in
                 anyFinal = anyFinal || shares[d].pending[i].final;
             samplesDone += shares[d].samplesDone;
         }
-        bool stop = allFinished || job.abort;
+        bool stop = allFinished || (job.abort && !job.state);
 
         // Compose snapshots into the image the caller shows: finished
         // bands right away (their buffers get reused), others every 0.7 s.
@@ -1113,15 +1166,27 @@ GRC_EXPORT int __cdecl grcRender(const RtScene* scene, int width, int height, in
                 for (size_t k = 0; k < list.size(); k++)
                 {
                     const Snapshot& sn = list[k];
+                    const bool full = job.state && !sn.lumSq.empty();       // the state to keep
                     for (size_t li = 0; li < sn.rows.size(); li++)
                     {
                         int y = sn.rows[li];
                         const float* src = &sn.accum[li * width * 4];
                         const int* cnt = &sn.count[li * width];
                         float* dst = rgba + (size_t)y * width * 4;
+                        if (full)
+                        {
+                            const size_t at = (size_t)y * width;
+                            memcpy(job.state->accum + at * 4, src, width * 4 * sizeof(float));
+                            memcpy(job.state->lumSq + at, &sn.lumSq[li * width], width * sizeof(float));
+                            memcpy(job.state->count + at, cnt, width * sizeof(int));
+                            if (job.state->aov && !sn.aov.empty())
+                                memcpy(job.state->aov + at * kAovFloats, &sn.aov[li * width * kAovFloats], width * kAovFloats * sizeof(float));
+                            stateRows++;
+                        }
+                        #define GR_INV(n) ((n) > 0 ? 1.0f / (n) : ((n) < -1 ? 1.0f / (-1 - (n)) : 0.0f))
                         for (int x = 0; x < width; x++)
                         {
-                            float inv = cnt[x] > 0 ? 1.0f / cnt[x] : 0.0f;
+                            float inv = GR_INV(cnt[x]);
                             dst[x * 4 + 0] = src[x * 4 + 0] * inv;
                             dst[x * 4 + 1] = src[x * 4 + 1] * inv;
                             dst[x * 4 + 2] = src[x * 4 + 2] * inv;
@@ -1134,7 +1199,7 @@ GRC_EXPORT int __cdecl grcRender(const RtScene* scene, int width, int height, in
                             float* ad = job.aovOut + (size_t)y * width * kAovFloats;
                             for (int x = 0; x < width; x++)
                             {
-                                float inv = cnt[x] > 0 ? 1.0f / cnt[x] : 0.0f;
+                                float inv = GR_INV(cnt[x]);
                                 for (size_t q = 0; q < kAovFloats; q++)
                                     ad[x * kAovFloats + q] = as[x * kAovFloats + q] * inv;
                             }
@@ -1146,12 +1211,12 @@ GRC_EXPORT int __cdecl grcRender(const RtScene* scene, int width, int height, in
         }
 
         int progressRows = (int)((double)samplesDone / (double)totalWork * height);
-        if (progress && !progress(user, rgba, &rowVersion[0], progressRows))
+        if (progress && !aborted && !progress(user, rgba, &rowVersion[0], progressRows))
         {
             job.abort = true;
             aborted = true;
         }
-        if (stop || aborted)
+        if (stop || (aborted && !job.state))
         {
             // Make sure nothing queued after the last look is lost.
             bool left = false;
@@ -1160,12 +1225,13 @@ GRC_EXPORT int __cdecl grcRender(const RtScene* scene, int width, int height, in
                 std::lock_guard<std::mutex> l(shares[d].lock);
                 left = !shares[d].pending.empty();
             }
-            if (left && !aborted && allFinished) continue;
+            if (left && (!aborted || job.state) && allFinished) continue;
             break;
         }
     }
     for (size_t i = 0; i < threads.size(); i++)
         threads[i].join();
+    if (job.state && job.error.empty() && stateRows >= height) job.state->saved = 1;
 
     if (stats)
     {

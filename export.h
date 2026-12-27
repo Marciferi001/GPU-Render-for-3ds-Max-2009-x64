@@ -10,6 +10,7 @@
 #include <map>
 #include <set>
 #include <vector>
+#include <string>
 
 struct ExportStats
 {
@@ -42,6 +43,9 @@ struct ExportInput
     int                    numDefLights;
     float                  shutter;     // motion blur: shutter open, in frames, centred on t (0 = off)
     bool                   clay;        // clay render: every material becomes plain grey
+    bool                   gi;          // global illumination is on
+    float                  fireLight;   // fire lights the scene: brightness (0 = it doesn't)
+    bool                   lightMixer;  // keep each light's share of the picture
     bool                   instanceAll; // every object as a mesh + transform (ActiveShade: a
                                         // move then reuses the object's cached BVH)
 };
@@ -52,6 +56,9 @@ void MakeCamera(const ViewParams& vp, int width, int height, float pixelAspect, 
 // Builds ViewParams for a camera node. Returns false if the node is not a camera.
 bool ViewFromCameraNode(INode* node, TimeValue t, int width, ViewParams& vp);
 
+std::string GrNarrow(const TCHAR* t);        // (backends.cpp)
+// One number from a MAXScript expression (exportenv.cpp).
+bool MxsNumber(const TCHAR* expr, float& out);
 void ExportScene(const ExportInput& in, RtSceneData& out, ExportStats& stats);
 
 // Parameters by internal (MAXScript) name, for Max objects whose classes

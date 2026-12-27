@@ -16,7 +16,7 @@
 #include "grc_api.h"
 
 #define GRS_MAGIC  0x31535247u   // "GRS1"
-#define GRS_ARRAYS 23
+#define GRS_ARRAYS 31
 
 struct GrsSettings
 {
@@ -40,6 +40,10 @@ inline void grsArrays(RtScene& s, const void** ptr[GRS_ARRAYS], size_t bytes[GRS
     GRS_A(envTexels, (size_t)s.envW * s.envH * 3)
     GRS_A(envMarginal, s.envCdfH + 1) GRS_A(envConditional, (size_t)s.envCdfH * (s.envCdfW + 1))
     GRS_A(photons, s.numPhotons)      GRS_A(photonCells, s.photonTable + 1)
+    GRS_A(volumes, s.numVolumes)      GRS_A(volData, s.numVolData)
+    GRS_A(lightTree, s.numLightTree)  GRS_A(lightDistant, s.numLightDistant)
+    GRS_A(lightMask, s.numLightMask)  GRS_A(matExtra, s.numMatExtra)
+    GRS_A(fogs, s.numFogs)            GRS_A(firePts, s.numFirePts)
 #undef GRS_A
 }
 

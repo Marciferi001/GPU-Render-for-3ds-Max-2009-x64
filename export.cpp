@@ -29,6 +29,9 @@
 #include "units.h"
 #include "sfx.h"
 #include "IParticleObjectExt.h"
+#include "volumes.h"
+#include "progress.h"
+#include "exportenv.h"
 
 //---------------------------------------------------------------------
 // Diagnostic log
@@ -95,7 +98,7 @@ void GrLogClose()
     gLog = NULL;
 }
 
-static TSTR Describe(MtlBase* m)
+TSTR Describe(MtlBase* m)
 {
     if (!m) return TSTR(_T("(none)"));
     TSTR cls;
@@ -105,8 +108,6 @@ static TSTR Describe(MtlBase* m)
     return s;
 }
 
-static inline RtVec3 ToRt(const Point3& p) { return rtV(p.x, p.y, p.z); }
-static inline RtVec3 ToRt(const Color& c)  { return rtV(c.r, c.g, c.b); }
 
 //---------------------------------------------------------------------
 // Parameters by name: Max's own maps and camera effects keep their
@@ -119,8 +120,8 @@ static bool PbNameEq(const TCHAR* a, const TCHAR* b)
 {
     for (;;)
     {
-        while (*a == _T(' ') || *a == _T('_') || *a == _T('-')) a++;
-        while (*b == _T(' ') || *b == _T('_') || *b == _T('-')) b++;
+        while (*a == _T(' ') || *a == _T('_') || *a == _T('-') || *a == _T('.')) a++;
+        while (*b == _T(' ') || *b == _T('_') || *b == _T('-') || *b == _T('.')) b++;
         if (!*a || !*b) return *a == *b;
         if (_totlower(*a) != _totlower(*b)) return false;
         a++; b++;
@@ -229,6 +230,53 @@ static int PbTabCount(Animatable* a, const TCHAR* name, IParamBlock2*& pb, Param
     return pb->Count(id);
 }
 
+// The parameters of older plug-ins (the Raytrace material): an IParamBlock,
+// whose names are those of its animation tracks.
+struct OldParams
+{
+    IParamBlock* pb;
+    std::vector<TSTR> names;
+    OldParams(Animatable* a) : pb(NULL)
+    {
+        Animatable* s = a && a->NumSubs() > 0 ? a->SubAnim(0) : NULL;
+        if (!s || s->SuperClassID() != PARAMETER_BLOCK_CLASS_ID) return;
+        pb = static_cast<IParamBlock*>(static_cast<ReferenceTarget*>(s));
+        names.resize(pb->NumParams());
+        for (int i = 0; i < s->NumSubs(); i++)
+        {
+            int p = pb->AnimNumToParamNum(i);
+            if (p >= 0 && p < (int)names.size()) names[p] = s->SubAnimName(i);
+        }
+    }
+    int Find(const TCHAR* n) const
+    {
+        for (size_t i = 0; i < names.size(); i++)
+            if (names[i].Length() > 0 && PbNameEq(names[i].data(), n)) return (int)i;
+        return -1;
+    }
+    Color Col(const TCHAR* n, TimeValue t, const Color& def) const
+    {
+        int i = Find(n);
+        if (i < 0) return def;
+        Interval iv = FOREVER;
+        Color c = def;
+        if (pb->GetParameterType(i) == TYPE_RGBA) { pb->GetValue(i, t, c, iv); return c; }
+        if (pb->GetParameterType(i) == TYPE_POINT3) { Point3 p; pb->GetValue(i, t, p, iv); return Color(p.x, p.y, p.z); }
+        return def;
+    }
+    float Num(const TCHAR* n, TimeValue t, float def) const
+    {
+        int i = Find(n);
+        if (i < 0) return def;
+        Interval iv = FOREVER;
+        float v = def;
+        if (pb->GetParameterType(i) == TYPE_FLOAT) { pb->GetValue(i, t, v, iv); return v; }
+        int k = 0;
+        if (pb->GetParameterType(i) == TYPE_INT || pb->GetParameterType(i) == TYPE_BOOL) { pb->GetValue(i, t, k, iv); return (float)k; }
+        return def;
+    }
+};
+
 // The Output rollout object of a map (Output map's own, or any map's).
 static StdTexoutGen* FindTexout(Texmap* tex)
 {
@@ -259,7 +307,7 @@ struct MsRand
 #endif
 
 // Objects from other renderers (V-Ray etc.): recognised by class name.
-static bool IsVRay(Animatable* a)
+bool IsVRay(Animatable* a)
 {
     if (!a) return false;
     TSTR cls;
@@ -301,6 +349,8 @@ void MakeCamera(const ViewParams& vp, int width, int height, float pixelAspect, 
     cam.winX0 = cam.winY0 = 0.0f;
     cam.winInv = 1.0f;
     cam.lensRadius = 0.0f; cam.focusDist = 0.0f;     // pinhole unless a camera sets DOF
+    cam.clipNear = cam.clipFar = 0.0f;
+    cam.pano = 0; cam.eyeDist = 0.0f; cam.fullW = float(width); cam.fullH = float(height);
     cam.blades = 0;
 
     Matrix3 c2w = Inverse(vp.affineTM);
@@ -333,7 +383,13 @@ bool ViewFromCameraNode(INode* node, TimeValue t, int width, ViewParams& vp)
     if (cam->IsOrtho())
     {
         // Same framing as the perspective view at the target distance.
-        float worldWidth = 2.0f * cam->GetTDist(t) * (float)tan(0.5 * (double)vp.fov);
+        // (GetTDist is 0 for cameras with a target.)
+        float dist = cam->GetTDist(t), d = 0.0f;
+        TCHAR cmd[128];
+        _stprintf(cmd, _T("at time %df (maxOps.getNodeByHandle %u).targetDistance"), t / GetTicksPerFrame(), (unsigned)node->GetHandle());
+        if (dist <= 0.0f && MxsNumber(cmd, d) && d > 0.0f) dist = d;
+        if (dist <= 0.0f && node->GetTarget()) dist = Length(node->GetTarget()->GetNodeTM(t).GetTrans() - tm.GetTrans());
+        float worldWidth = 2.0f * dist * (float)tan(0.5 * (double)vp.fov);
         vp.projType = PROJ_PARALLEL;
         vp.zoom = worldWidth / VIEW_DEFAULT_WIDTH;
     }
@@ -370,6 +426,8 @@ static void InitMaterial(RtMaterial& m)
     InitSlot(m.normalMap);
     InitSlot(m.emissionMap);
     InitSlot(m.translMap);
+    InitSlot(m.mixMap);
+    m.mixA = m.mixB = -1;
     m.absorb = rtV(1.0f, 1.0f, 1.0f);
     m.translucent = rtV(0.0f, 0.0f, 0.0f);
     m.translMix = 0.0f;
@@ -379,21 +437,10 @@ static void InitMaterial(RtMaterial& m)
     m.emissionStrength = 1.0f;
 }
 
-static unsigned int PackColor(const AColor& c)
-{
-    float v[4] = { c.r, c.g, c.b, c.a };
-    unsigned int out = 0;
-    for (int i = 0; i < 4; i++)
-    {
-        float x = v[i] < 0.0f ? 0.0f : (v[i] > 1.0f ? 1.0f : v[i]);
-        out |= ((unsigned int)(x * 255.0f + 0.5f)) << (i * 8);
-    }
-    return out;
-}
 
 // Calls EvalColor, guarding against maps that need a full renderer
 // (with /EHa, access violations are caught here too).
-static bool SafeEvalColor(Texmap* tex, MapContext& sc, AColor& out)
+bool SafeEvalColor(Texmap* tex, MapContext& sc, AColor& out)
 {
     try
     {
@@ -413,12 +460,10 @@ static bool SafeEvalColor(Texmap* tex, MapContext& sc, AColor& out)
 // changed and is baked again. Keys are only compared, never dereferenced.
 //---------------------------------------------------------------------
 struct Baked2D  { int n; std::vector<unsigned int> img; };
-struct BakedEnv { int w, h; bool screen; std::vector<float> img; };
 static std::map<Texmap*, Baked2D>  g2DCache;
-static std::map<Texmap*, BakedEnv> gEnvCache;
 
 // The texel positions checked before reusing a cached image.
-static void CheckPoints(int w, int h, std::vector<int>& xs, std::vector<int>& ys)
+void CheckPoints(int w, int h, std::vector<int>& xs, std::vector<int>& ys)
 {
     xs.clear(); ys.clear();
     for (int j = 0; j < 8; j++)
@@ -450,6 +495,16 @@ static bool Is3DMap(Texmap* tex, int depth = 0)
     return false;
 }
 
+// A map (or one inside it) of the 3D kind, whatever its coordinates.
+static bool HasXYZ(Texmap* tex, int depth = 0)
+{
+    if (!tex || depth > 16) return false;
+    if (tex->GetTheXYZGen()) return true;
+    for (int i = 0; i < tex->NumSubTexmaps(); i++)
+        if (HasXYZ(tex->GetSubTexmap(i), depth + 1)) return true;
+    return false;
+}
+
 // Maps that mean "trace a ray" in a reflection/refraction slot.
 static bool IsRayMap(Texmap* tex)
 {
@@ -458,6 +513,10 @@ static bool IsRayMap(Texmap* tex)
     Class_ID id = tex->ClassID();
     return id == Class_ID(ACUBIC_CLASS_ID, 0) || id == Class_ID(MIRROR_CLASS_ID, 0);
 }
+
+// A surface's light in cd/m2, in Max's render units (as kPhotometricScale for
+// photometric lights: 1500 cd/m2 = pi).
+static const float kEmitScale = 3.14159265f / 1500.0f;
 
 struct MaterialTable
 {
@@ -472,9 +531,14 @@ struct MaterialTable
     Matrix3 worldToCam;
     int bakeSize;
     int failedMaps;
+    bool force2Side, forceWire;            // Render Setup: Force 2-Sided, Force Wireframe
+    float forceWireSize;
+    std::vector<unsigned char> geomFlags;  // per material: MG_*, for ExportMesh
+    enum { MG_FACETED = 1, MG_FACEMAP = 2 };
 
     MaterialTable(RtSceneData& d, TimeValue time, const Matrix3& w2c)
-        : data(d), out(d.materials), t(time), worldToCam(w2c), bakeSize(1024), failedMaps(0), curIor(1.5f) {}
+        : data(d), out(d.materials), t(time), worldToCam(w2c), bakeSize(1024), failedMaps(0),
+          mixDepth(0), force2Side(false), forceWire(false), forceWireSize(1.0f), curIor(1.5f) {}
 
     // Statistics of 3D maps evaluated at vertices, for the log.
     std::vector<float> vmin, vmax;
@@ -493,6 +557,13 @@ struct MaterialTable
     int Add(const RtMaterial& m, int uvChannel, Texmap* vmap)
     {
         out.push_back(m);
+        if (forceWire && !m.mixKind && !(m.flags & RT_MF_WIRE))
+        {
+            RtMaterial& w = out.back();
+            w.flags = (w.flags | RT_MF_WIRE | RT_MF_VARY) & ~RT_MF_WIREUNITS;
+            w.wireSize = forceWireSize;
+        }
+        geomFlags.push_back(0);
         data.matGbuf.push_back(0);
         channel.push_back(uvChannel);
         vertexMap.push_back(vmap);
@@ -522,6 +593,25 @@ struct MaterialTable
         bool rgbFromAlpha = PbInt(tex, _T("rgbOutput"), t, 0) == 1;
         bool premult = PbInt(tex, _T("preMultAlpha"), t, 1) != 0;
         StdTexoutGen* to = FindTexout(tex);
+        // Cropping / Placement: only that part of the image, over the whole
+        // map; or the image made smaller and put there, with nothing around it.
+        int cx = 0, cy = 0, cw = w, chh = h;
+        bool place = false;
+        if (PbInt(tex, _T("apply"), t, 0))
+        {
+            float u0 = rtClamp01(PbFloat(tex, _T("clipu"), t, 0.0f)), v0 = rtClamp01(PbFloat(tex, _T("clipv"), t, 0.0f));
+            float uw = rtClamp01(PbFloat(tex, _T("clipw"), t, 1.0f)), vh = rtClamp01(PbFloat(tex, _T("cliph"), t, 1.0f));
+            cx = (int)(u0 * w + 0.5f); cy = (int)(v0 * h + 0.5f);
+            if (cx > w - 1) cx = w - 1;
+            if (cy > h - 1) cy = h - 1;
+            cw = (int)(uw * w + 0.5f); chh = (int)(vh * h + 0.5f);
+            if (cw > w - cx) cw = w - cx;
+            if (chh > h - cy) chh = h - cy;
+            if (cw < 1) cw = 1;
+            if (chh < 1) chh = 1;
+            place = PbInt(tex, _T("cropPlace"), t, 0) == 1;
+            GrLog(_T("    map %s: %s %d x %d pixels at %d, %d"), Describe(tex).data(), place ? _T("placed in") : _T("cropped to"), cw, chh, cx, cy);
+        }
         std::vector<unsigned int> img((size_t)w * h);
         std::vector<BMM_Color_64> row(w);
         for (int y = 0; y < h; y++)
@@ -549,6 +639,33 @@ struct MaterialTable
         }
         int flags = tex->GetTextureTiling() & (U_WRAP | V_WRAP | U_MIRROR | V_MIRROR);
         if (PbInt(tex, _T("monoOutput"), t, 0) == 1) flags |= RT_TEX_MONO_ALPHA;
+        if (place)
+        {
+            // Shrunk with a box filter over each new pixel.
+            std::vector<unsigned int> p((size_t)w * h, 0u);
+            for (int y = 0; y < chh; y++)
+                for (int x = 0; x < cw; x++)
+                {
+                    int xa = (int)((double)x * w / cw), xb = (int)((double)(x + 1) * w / cw), ya = (int)((double)y * h / chh), yb = (int)((double)(y + 1) * h / chh);
+                    if (xb <= xa) xb = xa + 1;
+                    if (yb <= ya) yb = ya + 1;
+                    unsigned int s[4] = { 0, 0, 0, 0 }, n = 0;
+                    for (int j = ya; j < yb && j < h; j++)
+                        for (int i = xa; i < xb && i < w; i++, n++)
+                            for (int c = 0; c < 4; c++) s[c] += (img[(size_t)j * w + i] >> (c * 8)) & 255u;
+                    unsigned int o = 0;
+                    for (int c = 0; c < 4 && n; c++) o |= ((s[c] + n / 2) / n) << (c * 8);
+                    p[(size_t)(cy + y) * w + cx + x] = o;
+                }
+            img.swap(p);
+        }
+        else if (cw < w || chh < h)
+        {
+            std::vector<unsigned int> p((size_t)cw * chh);
+            for (int y = 0; y < chh; y++) memcpy(&p[(size_t)y * cw], &img[(size_t)(cy + y) * w + cx], cw * sizeof(unsigned int));
+            img.swap(p);
+            w = cw; h = chh;
+        }
         return data.AddTexture(&img[0], w, h, flags);
     }
 
@@ -762,6 +879,57 @@ struct MaterialTable
         o.dst = reg;
         o.col = rtV(c.r, c.g, c.b);
         pc.ops.push_back(o);
+    }
+
+    // RT_OP_CURVE with the table y: RT_CURVE_N colours for 0..1 and the one for 2.
+    void CurveOp(RtProcOp& o, const std::vector<AColor>& y, int reg, std::vector<RtProcOp>& extra)
+    {
+        o.op = RT_OP_CURVE;
+        int k = 0;
+        for (int ch = 0; ch < 3; ch++)
+            for (int j = 0; j <= RT_CURVE_N; j++, k++)
+            {
+                float v = ch == 0 ? y[j].r : (ch == 1 ? y[j].g : y[j].b);
+                if (j == RT_CURVE_N) { const AColor& w = y[j - 1]; v -= ch == 0 ? w.r : (ch == 1 ? w.g : w.b); }   // slope beyond 1
+                if (k % 18 == 0) { RtProcOp d; InitOp(d); d.op = RT_OP_DATA; d.dst = reg; extra.push_back(d); }
+                RtProcOp& d = extra.back();
+                if (k % 18 < 12) d.m[k % 18] = v; else d.p[k % 18 - 12] = v;
+            }
+    }
+
+    // What a Color Correction map's lightness settings do to greys, from Max: a copy
+    // of the map without its input map, hue, saturation and tint, asked for each grey.
+    bool LightnessTable(Texmap* tex, std::vector<AColor>& y)
+    {
+        IParamBlock2* pb; ParamID id;
+        theHold.Suspend();
+        RemapDir* remap = NewRemapDir();
+        Texmap* c = static_cast<Texmap*>(remap->CloneRef(tex));
+        bool ok = c != NULL;
+        if (ok)
+        {
+            remap->Backpatch();
+            static const TCHAR* zero[] = { _T("hueShift"), _T("saturation"), _T("tintStrength") };
+            for (int k = 0; k < 3; k++) if (PbFind(c, zero[k], pb, id)) pb->SetValue(id, t, 0.0f);
+            if (PbFind(c, _T("rewireMode"), pb, id)) pb->SetValue(id, t, 0);
+            if (PbFind(c, _T("map"), pb, id)) pb->SetValue(id, t, (Texmap*)NULL);
+            MapContext sc(t, Matrix3(1));
+            for (int k = 0; k <= RT_CURVE_N && ok; k++)
+            {
+                float x = k < RT_CURVE_N ? k / (float)(RT_CURVE_N - 1) : 2.0f;
+                AColor grey4(x, x, x, 1.0f);
+                Color grey(x, x, x);
+                ok = PbFind(c, _T("color"), pb, id)
+                     && (pb->GetParameterType(id) == TYPE_FRGBA ? pb->SetValue(id, t, grey4) : pb->SetValue(id, t, grey));
+                AColor v;
+                if (ok) { PrepareTexmap(c, t); ok = SafeEvalColor(c, sc, v); }
+                y.push_back(v);
+            }
+            c->MaybeAutoDelete();
+        }
+        remap->DeleteThis();
+        theHold.Resume();
+        return ok;
     }
 
     bool TilesLayout(ProcCompile& pc, Texmap* tex, RtProcOp& o, int reg, std::vector<RtProcOp>& extra)
@@ -1150,12 +1318,27 @@ struct MaterialTable
                 pc.ops.back().col = rtV(1.0f, 1.0f, 1.0f);
             StdTexoutGen* to = FindTexout(tex);
             if (!to) { pc.why = _T("Output map without its Output settings"); return false; }
-            if (to->GetFlag(TEXOUT_COLOR_MAP)) { pc.why = _T("Output colour map curves are not supported yet"); return false; }
+            o.p[2] = to->GetOutAmt(t);
+            if (to->GetFlag(TEXOUT_COLOR_MAP))
+            {
+                // A colour map curve: the whole rollout as a table, from Max itself.
+                std::vector<AColor> y;
+                for (int k = 0; k <= RT_CURVE_N; k++)
+                {
+                    float x = k < RT_CURVE_N ? k / (float)(RT_CURVE_N - 1) : 2.0f;
+                    y.push_back(to->Filter(AColor(x, x, x, 1.0f)));
+                }
+                CurveOp(o, y, reg, extra);
+                o.a = reg + 1;
+                o.flags = to->GetAlphaFromRGB() ? 4 : 0;
+            }
+            else
+            {
             o.op = RT_OP_OUTPUT; o.a = reg + 1;
             o.flags = (to->GetInvert() ? 1 : 0) | (to->GetClamp() ? 2 : 0) | (to->GetAlphaFromRGB() ? 4 : 0);
             o.p[0] = to->GetRGBAmt(t);
             o.p[1] = to->GetRGBOff(t);
-            o.p[2] = to->GetOutAmt(t);
+            }
         }
         else if (id == Class_ID(TINT_CLASS_ID, 0))
         {
@@ -1170,7 +1353,7 @@ struct MaterialTable
         }
         else if (_tcsicmp(cls.data(), _T("Color Correction")) == 0)
         {
-            if (PbInt(tex, _T("lightnessMode"), t, 0) != 0) { pc.why = _T("Color Correction's Advanced lightness is not supported yet"); return false; }
+            const bool advanced = PbInt(tex, _T("lightnessMode"), t, 0) != 0;
             Texmap* sub = PbTexmap(tex, _T("map"), t);
             if (sub) { if (!Node(pc, sub, reg + 1, depth + 1)) return false; }
             else ConstOp(pc, reg + 1, PbColor(tex, _T("color"), t, Color(0.5f, 0.5f, 0.5f)));
@@ -1190,8 +1373,24 @@ struct MaterialTable
             Color tint = PbColor(tex, _T("tint"), t, Color(1, 1, 1));
             o.p[2] = rtCcHue(rtV(tint.r, tint.g, tint.b));
             o.p[3] = PbFloat(tex, _T("tintStrength"), t, 0.0f) / 100.0f;
-            o.p[4] = PbFloat(tex, _T("brightness"), t, 0.0f) / 100.0f;
-            o.p[5] = PbFloat(tex, _T("contrast"), t, 0.0f) / 100.0f;
+            if (!advanced)
+            {
+                o.p[4] = PbFloat(tex, _T("brightness"), t, 0.0f) / 100.0f;
+                o.p[5] = PbFloat(tex, _T("contrast"), t, 0.0f) / 100.0f;
+            }
+            else
+            {
+                // Advanced lightness (gain, gamma, pivot, lift): first the hue and
+                // saturation part as above, then a table of what Max does to greys.
+                std::vector<AColor> y;
+                if (!LightnessTable(tex, y)) { pc.why = _T("Color Correction's Advanced lightness could not be read"); return false; }
+                o.dst = reg;
+                pc.ops.push_back(o);
+                InitOp(o);
+                o.dst = reg;
+                CurveOp(o, y, reg, extra);
+                o.a = reg; o.p[2] = 1.0f;
+            }
         }
         else if (id == Class_ID(COMPOSITE_CLASS_ID, 0))
         {
@@ -1321,13 +1520,14 @@ struct MaterialTable
             pc.why = TSTR(_T("3D map type not supported on the GPU yet: ")) + cls;
             return false;
         }
-        if (o.coord != RT_PC_UV && pc.unit <= 0.0f)
+        if ((o.coord != RT_PC_UV || tex->GetTheXYZGen()) && pc.unit == 0.0f)
         {
             // World length of one map unit (for bump), from the transform's scale.
             float s = 0.0f;
             for (int r = 0; r < 3; r++)
                 s += sqrtf(o.m[r * 4] * o.m[r * 4] + o.m[r * 4 + 1] * o.m[r * 4 + 1] + o.m[r * 4 + 2] * o.m[r * 4 + 2]);
             pc.unit = s > 0.0f ? 3.0f / s : 0.0f;
+            if (o.coord == RT_PC_UV) pc.unit = -pc.unit;        // in UV units
         }
         pc.ops.push_back(o);
         pc.ops.insert(pc.ops.end(), extra.begin(), extra.end());
@@ -1501,9 +1701,562 @@ struct MaterialTable
         RtMaterial m;
         InitMaterial(m);
         m.diffuse = rtV(GetRValue(wire) / 255.0f, GetGValue(wire) / 255.0f, GetBValue(wire) / 255.0f);
+        if (!force2Side) m.flags |= RT_MF_ONESIDED;
         int id = Add(m, -1, NULL);
         byWire[wire] = id;
         return id;
+    }
+
+    // --- Materials made of other materials ---
+    int mixDepth;
+    // One more layer: sub covers base by m's amount (m: mix settings only).
+    int AddMix(Mtl* mtl, RtMaterial mix, int base, int sub)
+    {
+        const RtMaterial a = out[base], b = out[sub];
+        RtMaterial m = a;                      // what simple code sees: the first material
+        m.mixKind = mix.mixKind; m.mixA = base; m.mixB = sub;
+        m.mixAmt = mix.mixAmt; m.mixLo = mix.mixLo; m.mixHi = mix.mixHi; m.mixMap = mix.mixMap;
+        // (Glow is found by hitting it, not sampled: which part glows isn't known here.)
+        m.selfIllum = rtV(0.0f, 0.0f, 0.0f); m.selfIllumAmt = 0.0f; InitSlot(m.emissionMap);
+        m.flags = mix.flags & (RT_MF_MIXCURVE | RT_MF_MIXLOCAL);
+        if ((a.flags & b.flags) & RT_MF_ONESIDED && mix.mixKind != RT_MIX_DOUBLE) m.flags |= RT_MF_ONESIDED;
+        if (!rtIsOpaque(a) || !rtIsOpaque(b) || a.opacFall > 0.0f || b.opacFall > 0.0f) m.flags |= RT_MF_VARY;
+        m.opacFall = 0.0f;
+        int cs = mix.priority;                 // the mask's channel + 1 (borrowed field)
+        m.priority = a.priority > b.priority ? a.priority : b.priority;
+        int ch = channel[base] >= 0 ? channel[base] : (channel[sub] >= 0 ? channel[sub] : cs - 1);
+        if ((channel[sub] >= 0 && channel[sub] != ch) || (cs > 0 && cs - 1 != ch))
+            GrLog(_T("    %s: its materials use different map channels - only channel %d is supported"), Describe(mtl).data(), ch);
+        Texmap* vm = vertexMap[base] ? vertexMap[base] : vertexMap[sub];
+        if (vertexMap[base] && vertexMap[sub] && vertexMap[base] != vertexMap[sub])
+            GrLog(_T("    %s: two different maps evaluated per vertex are not supported - the first is used"), Describe(mtl).data());
+        int id = Add(m, ch, vm);
+        geomFlags[id] = geomFlags[base];
+        return id;
+    }
+    // The material for a slot of a mix (NULL: black).
+    int SubMtl(Mtl* sub) { return sub ? ForFace(sub, 0, 0) : FromWireColor(0); }
+
+    // Blend, Double Sided, Top/Bottom, Composite, Shellac. -1: not one of them.
+    int FromMix(Mtl* mtl)
+    {
+        const Class_ID c = mtl->ClassID();
+        TSTR cls;
+        mtl->GetClassName(cls);
+        const bool blend = c == Class_ID(MIXMAT_CLASS_ID, 0), dbl = c == Class_ID(DOUBLESIDED_CLASS_ID, 0), top = c == Class_ID(CMTL_CLASS_ID, 0);
+        const bool shellac = _tcsicmp(cls.data(), _T("Shellac")) == 0, comp = c == Class_ID(1641811159, 325323510);
+        if (!blend && !dbl && !top && !shellac && !comp) return -1;
+        if (mixDepth >= 4)
+        {
+            GrLog(_T("    %s: more than 4 materials inside each other are not supported - rendered black"), Describe(mtl).data());
+            return FromWireColor(0);
+        }
+        mixDepth++;
+        RtMaterial mix;
+        InitMaterial(mix);
+        int id = -1;
+        GrLog(_T("  material %s"), Describe(mtl).data());
+        if (comp)
+        {
+            IParamBlock2 *pm, *pe, *pt, *pa; ParamID im, ie, it, ia;
+            int n = PbTabCount(mtl, _T("materialList"), pm, im);
+            int ne = PbTabCount(mtl, _T("mapEnables"), pe, ie), nt = PbTabCount(mtl, _T("mixType"), pt, it), na = PbTabCount(mtl, _T("amount"), pa, ia);
+            Interval iv = FOREVER;
+            for (int i = 0; i < n; i++)
+            {
+                Mtl* s = NULL;
+                int on = 1, type = 2; float amt = 100.0f;
+                pm->GetValue(im, t, s, iv, i);
+                if (i > 0)
+                {
+                    if (i - 1 < ne) pe->GetValue(ie, t, on, iv, i - 1);
+                    if (i - 1 < nt) pt->GetValue(it, t, type, iv, i - 1);
+                    if (i - 1 < na) pa->GetValue(ia, t, amt, iv, i - 1);
+                }
+                if (!s || !on) continue;
+                int sub = SubMtl(s);
+                if (id < 0) { id = sub; continue; }
+                if (type == 1) GrLog(_T("    %s: Subtractive Opacity is not supported - mixed in instead"), Describe(mtl).data());
+                mix.mixKind = RT_MIX_BLEND; mix.mixAmt = rtClamp01(amt * 0.01f);
+                id = AddMix(mtl, mix, id, sub);
+            }
+            if (id < 0) id = FromWireColor(0);
+        }
+        else
+        {
+            Mtl *a = mtl->GetSubMtl(0), *b = mtl->GetSubMtl(1);
+            bool onA = shellac || PbInt(mtl, _T("map1Enabled"), t, 1) != 0, onB = shellac || PbInt(mtl, _T("map2Enabled"), t, 1) != 0;
+            if (blend)
+            {
+                mix.mixKind = RT_MIX_BLEND;
+                mix.mixAmt = PbPercent(mtl, _T("mixAmount"), t, 0.0f);
+                Texmap* mask = mtl->GetSubTexmap(0);
+                if (mask && PbInt(mtl, _T("maskEnabled"), t, 1))
+                {
+                    int ch = -1;
+                    if (Slot(mask, 1.0f, mix.mixMap, ch) == SLOT_3D)
+                    {
+                        InitSlot(mix.mixMap);
+                        GrLog(_T("    mask %s: 3D maps that the GPU can't evaluate are not supported here - ignored"), Describe(mask).data());
+                    }
+                    mix.priority = ch + 1;
+                    if (PbInt(mtl, _T("useCurve"), t, 0))
+                    {
+                        mix.flags |= RT_MF_MIXCURVE;
+                        mix.mixLo = PbFloat(mtl, _T("lower"), t, 0.25f);
+                        mix.mixHi = rtMaxf(PbFloat(mtl, _T("upper"), t, 0.75f), mix.mixLo + 1e-4f);
+                    }
+                }
+            }
+            else if (dbl) { mix.mixKind = RT_MIX_DOUBLE; mix.mixAmt = PbPercent(mtl, _T("translucency"), t, 0.0f); }
+            else if (top)
+            {
+                mix.mixKind = RT_MIX_TOPBOTTOM;
+                mix.mixLo = 2.0f * PbPercent(mtl, _T("position"), t, 0.5f) - 1.0f;
+                mix.mixHi = PbPercent(mtl, _T("blend"), t, 0.0f);
+                if (PbInt(mtl, _T("coordinates"), t, 0) == 1) mix.flags |= RT_MF_MIXLOCAL;
+            }
+            else { mix.mixKind = RT_MIX_ADD; mix.mixAmt = PbPercent(mtl, _T("shellacColorBlend"), t, 0.0f); }
+            int ia = SubMtl(onA ? a : NULL), ib = SubMtl(onB ? b : NULL);
+            if (blend && !onA && a) id = ib;
+            else if (blend && !onB) id = ia;
+            else id = AddMix(mtl, mix, ia, ib);
+            GrLog(_T("    %s of two materials, amount %.2f%s"), cls.data(), mix.mixAmt, rtSlotOn(mix.mixMap) ? _T(" (from the mask)") : _T(""));
+        }
+        mixDepth--;
+        return id;
+    }
+
+    // Matte/Shadow: shows the background, and the shadows that fall on it.
+    int FromMatte(Mtl* mtl)
+    {
+        RtMaterial m;
+        InitMaterial(m);
+        m.flags = RT_MF_MATTE;
+        if (PbInt(mtl, _T("receiveShadows"), t, 1)) m.flags |= RT_MF_MATTESHADOW;
+        if (PbInt(mtl, _T("affectAlpha"), t, 1)) m.flags |= RT_MF_MATTEALPHA;
+        if (PbInt(mtl, _T("opaqueAlpha"), t, 0)) m.flags |= RT_MF_OPAQUEALPHA;
+        m.matteBright = rtClamp01(PbFloat(mtl, _T("shadowBrightness"), t, 0.0f));
+        m.diffuse = ToRt(PbColor(mtl, _T("color"), t, Color(0.0f, 0.0f, 0.0f)));
+        if (!force2Side) m.flags |= RT_MF_ONESIDED;
+        GrLog(_T("  material %s: matte%s"), Describe(mtl).data(), (m.flags & RT_MF_MATTESHADOW) ? _T(", receives shadows") : _T(""));
+        if (mtl->GetSubTexmap(0)) GrLog(_T("    %s: its reflection map is not supported - ignored"), Describe(mtl).data());
+        return Add(m, -1, NULL);
+    }
+
+    // An enabled map of a material whose parameters have names: name and name_on / Enable.
+    Texmap* NamedMap(Mtl* mtl, const TCHAR* name, const TCHAR* on)
+    {
+        return PbInt(mtl, on, t, 1) ? PbTexmap(mtl, name, t) : NULL;
+    }
+    void ColorSlot(Texmap* tx, RtMaterial& m, int& uvChannel, Texmap*& vmap)
+    {
+        if (tx && Slot(tx, 1.0f, m.diffuseMap, uvChannel) == SLOT_3D)
+        {
+            PrepareTexmap(tx, t);
+            vmap = tx;
+            m.vertexDiffuseAmt = 1.0f;
+        }
+    }
+    void BumpSlot(Texmap* tx, float amt, RtMaterial& m, int& uvChannel)
+    {
+        if (tx && !NormalBump(tx, amt, m, uvChannel) && Slot(tx, 1.0f, m.bumpMap, uvChannel) == SLOT_TEXTURE)
+        {
+            m.bumpAmount = amt;
+            if (m.bumpMap.proc >= 0 && !HasXYZ(tx)) m.flags |= RT_MF_BUMP2D;
+        }
+    }
+
+    // What only this material has (RtScene::matExtra).
+    static RtMatExtra NewExtra()
+    {
+        RtMatExtra x;
+        memset(&x, 0, sizeof(x));
+        InitSlot(x.reflColMap); InitSlot(x.reflGlossMap); InitSlot(x.refrColMap); InitSlot(x.refrGlossMap); InitSlot(x.addMap);
+        x.filmIor = 1.33f; x.flakeAlpha = 0.01f; x.flakeSize = 1.0f;
+        x.edgeBias = x.litBias = x.diffBias = 1.0f;
+        return x;
+    }
+    void SetExtra(RtMaterial& m, const RtMatExtra& x) { data.matExtra.push_back(x); m.extra = (int)data.matExtra.size(); }
+
+    // The first of these colours that has a map (mental ray: name + "_shader",
+    // switched by name + "_connected") gives the material its colour.
+    bool MrColorMap(Mtl* mtl, const TCHAR* const* names, int n, RtMaterial& m, int& uvChannel, Texmap*& vmap)
+    {
+        for (int i = 0; i < n; i++)
+        {
+            TSTR s(names[i]), c(names[i]);
+            s += _T("_shader"); c += _T("_connected");
+            IParamBlock2* pb; ParamID id;
+            if (!PbFind(mtl, s.data(), pb, id) || !PbInt(mtl, c.data(), t, 1)) continue;
+            Texmap* tx = pb->GetParameterType(id) == TYPE_TEXMAP ? pb->GetTexmap(id, t) : NULL;
+            if (!tx) continue;
+            GrLog(_T("    colour from the map in %s"), names[i]);
+            ColorSlot(tx, m, uvChannel, vmap);
+            return true;
+        }
+        return false;
+    }
+
+    // Ink 'n Paint, and mental ray's car paint and subsurface materials.
+    // False: not one of them.
+    bool FromToonOrMr(Mtl* mtl, RtMaterial& m, int& uvChannel, Texmap*& vmap)
+    {
+        const Class_ID c = mtl->ClassID();
+        if (c == Class_ID(27793050, 1295605925))                   // Ink 'n Paint
+        {
+            RtMatExtra x = NewExtra();
+            x.flags = RT_X_INK;
+            m.selfIllum = rtV(0.0f, 0.0f, 0.0f); m.selfIllumAmt = 0.0f; m.specLevel = 0.0f;
+            m.diffuse = ToRt(PbColor(mtl, _T("paint_color"), t, Color(0.31f, 0.65f, 0.82f)));
+            m.opacity = PbInt(mtl, _T("paint_on"), t, 1) ? 1.0f : 0.0f;
+            if (m.opacity < 1.0f) m.flags |= RT_MF_VARY;
+            x.paintLevels = PbInt(mtl, _T("paint_levels"), t, 2);
+            x.shadeAmt = PbPercent(mtl, _T("shade_amt"), t, 0.7f);
+            x.shadeCol = ToRt(PbColor(mtl, _T("shade_color"), t, Color(0.16f, 0.31f, 0.39f)));
+            if (!PbInt(mtl, _T("shade_amt_on"), t, 1)) x.flags |= RT_X_SHADECOL;
+            if (PbInt(mtl, _T("spec_on"), t, 0)) x.flags |= RT_X_INKSPEC;
+            x.inkSpecCol = ToRt(PbColor(mtl, _T("spec_color"), t, Color(1.0f, 1.0f, 1.0f)));
+            x.inkSpecExp = powf(2.0f, 1.0f + 10.0f * PbPercent(mtl, _T("spec_gloss"), t, 0.5f));
+            if (PbInt(mtl, _T("ink_on"), t, 1))
+            {
+                // One width: Max varies it with the light when asked to.
+                float w0 = PbFloat(mtl, _T("min_ink_width"), t, 2.0f), w1 = PbFloat(mtl, _T("max_ink_width"), t, 4.0f);
+                bool vary = PbInt(mtl, _T("ink_auto_vary_on"), t, 0) != 0;
+                x.inkWidth = rtMaxf(vary ? 0.75f * w0 + 0.25f * w1 : w0, 0.5f);
+                x.inkCol = ToRt(PbColor(mtl, PbInt(mtl, _T("out_ink_on"), t, 1) ? _T("color1") : _T("smgroup_edge_ink_color"), t, Color(0.0f, 0.0f, 0.0f)));
+                x.flags |= RT_X_INKLINES;
+            }
+            if (PbInt(mtl, _T("paint_map_on"), t, 0)) ColorSlot(PbTexmap(mtl, _T("paint_map"), t), m, uvChannel, vmap);
+            if (PbInt(mtl, _T("bump_map_on"), t, 0)) BumpSlot(PbTexmap(mtl, _T("bump_map"), t), PbPercent(mtl, _T("bump_map_amt"), t, 0.3f), m, uvChannel);
+            const TCHAR* skip[] = { _T("spec_map"), _T("shade_color_map"), _T("width_map"), _T("out_ink_map"), _T("matid_map"), _T("smgroup_edge_map") };
+            for (int k = 0; k < 6; k++)
+                if (PbTexmap(mtl, skip[k], t)) GrLog(_T("    %s: map in %s is not supported - ignored"), Describe(mtl).data(), skip[k]);
+            GrLog(_T("    Ink 'n Paint: %d paint levels, ink %.1f pixels wide"), x.paintLevels, x.inkWidth);
+            SetExtra(m, x);
+            return true;
+        }
+        if (c.PartA() != 2004030991) return false;                 // (made of mental ray shaders)
+        const ULONG b = c.PartB();
+        if (b == (ULONG)1427207310)                                // Car Paint
+        {
+            RtMatExtra x = NewExtra();
+            float dw = PbFloat(mtl, _T("diffuse_weight"), t, 1.0f), fw = PbFloat(mtl, _T("flake_weight"), t, 1.0f);
+            m.model = RT_MODEL_PBR;
+            m.selfIllum = rtV(0.0f, 0.0f, 0.0f); m.selfIllumAmt = 0.0f; m.opacity = 1.0f;
+            m.diffuse = ToRt(PbColor(mtl, _T("base_color"), t, Color(0.8f, 0.1f, 0.0f))) * dw;
+            m.roughness = 0.0f;
+            const TCHAR* cn[1] = { _T("base_color") };
+            MrColorMap(mtl, cn, 1, m, uvChannel, vmap);
+            x.flags = RT_X_CAR;
+            x.edgeCol = ToRt(PbColor(mtl, _T("edge_color"), t, Color(0.0f, 0.0f, 0.0f))) * dw;
+            x.litCol = ToRt(PbColor(mtl, _T("lit_color"), t, Color(0.6f, 0.0f, 0.2f))) * dw;
+            x.edgeBias = rtMaxf(PbFloat(mtl, _T("edge_color_bias"), t, 1.0f), 0.01f);
+            x.litBias = rtMaxf(PbFloat(mtl, _T("lit_color_bias"), t, 8.0f), 0.01f);
+            x.diffBias = rtMaxf(PbFloat(mtl, _T("diffuse_bias"), t, 1.5f), 0.01f);
+            x.spec1Col = ToRt(PbColor(mtl, _T("spec"), t, Color(1.0f, 1.0f, 1.0f))) * PbFloat(mtl, _T("spec_weight"), t, 0.2f);
+            x.spec2Col = ToRt(PbColor(mtl, _T("spec_sec"), t, Color(1.0f, 1.0f, 1.0f))) * PbFloat(mtl, _T("spec_sec_weight"), t, 0.3f);
+            x.spec1Exp = PbFloat(mtl, _T("spec_exp"), t, 60.0f); x.spec2Exp = PbFloat(mtl, _T("spec_sec_exp"), t, 25.0f);
+            // Flakes glint in the lights (and mirror their surroundings when Reflect is set).
+            float fe = rtMaxf(PbFloat(mtl, _T("flake_exp"), t, 45.0f), 1.0f);
+            x.flakes = fw > 0.0f ? rtClamp01(PbFloat(mtl, _T("flake_density"), t, 0.5f)) : 0.0f;
+            x.flakeSize = rtMaxf(PbFloat(mtl, _T("flake_scale"), t, 0.12f), 1e-4f);
+            x.flakeTilt = 0.35f * PbFloat(mtl, _T("flake_strength"), t, 0.8f);
+            x.flakeAlpha = sqrtf(2.0f / (fe + 2.0f));
+            // (a power lobe's strength as the same lobe spread by its width)
+            x.flakeCol = ToRt(PbColor(mtl, _T("flake_color"), t, Color(1.0f, 1.0f, 1.0f))) * (fw * 4.0f * x.flakeAlpha * x.flakeAlpha);
+            if (PbFloat(mtl, _T("flake_reflect"), t, 0.0f) > 0.0f) x.flags |= RT_X_FLAKEENV;
+            m.reflCol = ToRt(PbColor(mtl, _T("reflection_color"), t, Color(1.0f, 1.0f, 1.0f)));
+            m.refl0 = PbFloat(mtl, _T("reflection_base_weight"), t, 0.2f);
+            m.refl90 = rtMaxf(m.refl0 + (PbFloat(mtl, _T("reflection_edge_weight"), t, 1.0f) - m.refl0) * 0.75f, 1e-4f);
+            GrLog(_T("    car paint: flakes %.2f, %.3g units; reflectivity %.2f to %.2f"), x.flakes, x.flakeSize, m.refl0, m.refl90);
+            SetExtra(m, x);
+            return true;
+        }
+        const bool fast = b == (ULONG)-1422106089, skin = b == (ULONG)-1775007863 || b == (ULONG)-1775015108, phys = b == (ULONG)1313706113;
+        if (fast || skin || phys)                                  // SSS Fast, SSS Fast Skin, SSS Physical
+        {
+            // As GPU PBR with subsurface scattering: the layers' colours laid over each
+            // other (their Screen compositing), and their average radius.
+            m.model = RT_MODEL_PBR;
+            m.selfIllum = rtV(0.0f, 0.0f, 0.0f); m.selfIllumAmt = 0.0f; m.opacity = 1.0f;
+            RtVec3 rest = rtV(1.0f, 1.0f, 1.0f);
+            float r = 0.0f, rw = 0.0f, scale = PbFloat(mtl, _T("scale_conversion"), t, 1.0f);
+            if (phys)
+            {
+                IParamBlock2* pb; ParamID id;
+                Point3 ab(0.1f, 0.1f, 0.1f), sc(1.0f, 1.0f, 1.0f);
+                Interval iv = FOREVER;
+                if (PbFind(mtl, _T("absorption_coeff"), pb, id)) pb->GetValue(id, t, ab, iv);
+                if (PbFind(mtl, _T("scattering_coeff"), pb, id)) pb->GetValue(id, t, sc, iv);
+                float g = PbFloat(mtl, _T("scattering_anisotropy"), t, 0.8f), k[3];
+                for (int i = 0; i < 3; i++)
+                {
+                    // The colour a thick piece has (diffusion theory).
+                    float s1 = sc[i] * (1.0f - g), a1 = s1 / rtMaxf(s1 + ab[i], 1e-6f);
+                    k[i] = 0.5f * a1 * (1.0f + expf(-4.0f / 3.0f * sqrtf(3.0f * (1.0f - a1)))) * expf(-sqrtf(3.0f * (1.0f - a1)));
+                }
+                m.diffuse = ToRt(PbColor(mtl, _T("transmission"), t, Color(0.8f, 0.8f, 0.8f)) * Color(k[0], k[1], k[2]) + PbColor(mtl, _T("material"), t, Color(0.1f, 0.1f, 0.1f)));
+                r = 1.0f / rtMaxf((ab.x + ab.y + ab.z + (sc.x + sc.y + sc.z) * (1.0f - g)) / 3.0f * rtMaxf(scale, 1e-6f), 1e-6f);
+                rw = 1.0f;
+            }
+            else
+            {
+                const TCHAR* n[4] = { _T("diffuse"), _T("front_sss"), _T("mid_sss"), _T("back_sss") };
+                for (int i = 0; i < 4; i++)
+                {
+                    TSTR a(n[i]), w(n[i]), d(n[i]);
+                    a += _T("_color"); w += _T("_weight"); d += _T("_radius");
+                    Color cc = PbColor(mtl, a.data(), t, Color(0.0f, 0.0f, 0.0f));
+                    float ww = PbFloat(mtl, w.data(), t, 0.0f);
+                    TSTR sh(a); sh += _T("_shader");
+                    if (PbTexmap(mtl, sh.data(), t)) cc = Color(1.0f, 1.0f, 1.0f);     // (times the map, below)
+                    rest = rest * rtV(1.0f - rtClamp01(cc.r * ww), 1.0f - rtClamp01(cc.g * ww), 1.0f - rtClamp01(cc.b * ww));
+                    if (i > 0) { r += ww * PbFloat(mtl, d.data(), t, 0.0f); rw += ww; }
+                }
+                float ow = skin ? PbFloat(mtl, _T("overall_weight"), t, 1.0f) : 1.0f;
+                m.diffuse = (rtV(1.0f, 1.0f, 1.0f) - rest) * ToRt(PbColor(mtl, _T("overall_color"), t, Color(1.0f, 1.0f, 1.0f))) * ow;
+                if (scale > 0.0f) r /= scale;
+            }
+            // Negative: only with Global Illumination, else a plain surface of that colour (see Render).
+            m.sssRadius = rw > 0.0f ? -0.5f * r / rw : 0.0f;        // (their radius is how far light spreads, ours a step)
+            float e = skin ? PbFloat(mtl, _T("primary_shinyness"), t, 5.0f) : PbFloat(mtl, _T("exponent"), t, 33.0f);
+            m.roughness = phys ? 0.5f : powf(2.0f / (rtMaxf(e, 1.0f) + 2.0f), 0.25f);
+            float sp = skin ? PbFloat(mtl, _T("primary_weight"), t, 0.3f) : (phys ? 0.0f : 0.5f);
+            m.refl0 = 0.12f * sp; m.refl90 = rtMaxf(skin ? 0.5f * PbFloat(mtl, _T("primary_edge_weight"), t, 0.8f) : sp, 1e-4f);
+            m.reflCol = ToRt(skin ? PbColor(mtl, _T("primary_spec_color"), t, Color(1.0f, 1.0f, 1.0f)) : PbColor(mtl, _T("Specular"), t, Color(1.0f, 1.0f, 1.0f)));
+            const TCHAR* cn[5] = { _T("overall_color"), _T("front_sss_color"), _T("mid_sss_color"), _T("diffuse_color"), _T("transmission") };
+            if (MrColorMap(mtl, cn, 5, m, uvChannel, vmap))
+            {
+                RtMatExtra x = NewExtra();
+                x.flags = RT_X_TINT; x.litCol = m.diffuse;
+                m.diffuse = rtV(1.0f, 1.0f, 1.0f);
+                SetExtra(m, x);
+            }
+            // Its bump: a "Bump (3dsmax)" shader that holds the map.
+            if (Texmap* bs = PbTexmap(mtl, _T("bump"), t))
+                BumpSlot(PbTexmap(bs, _T("map"), t), 0.3f * PbFloat(bs, _T("multiplier"), t, 1.0f), m, uvChannel);
+            GrLog(_T("    mental ray subsurface as GPU PBR: colour %.2f %.2f %.2f, scattering distance %.3g (needs Global Illumination)"),
+                  m.extra ? data.matExtra.back().litCol.x : m.diffuse.x, m.extra ? data.matExtra.back().litCol.y : m.diffuse.y,
+                  m.extra ? data.matExtra.back().litCol.z : m.diffuse.z, -m.sssRadius);
+            return true;
+        }
+        return false;
+    }
+
+    // Arch & Design (mental ray), Architectural and Raytrace, as GPU PBR settings
+    // (Raytrace without transparency: as Standard, for its highlight). False: not one of them.
+    bool FromOtherMtl(Mtl* mtl, RtMaterial& m, int& uvChannel, Texmap*& vmap)
+    {
+        TSTR cls;
+        mtl->GetClassName(cls);
+        const Class_ID c = mtl->ClassID();
+        if (c == Class_ID(1890604853, 1242969684) || c == Class_ID(332471230, 1763586103) || c == Class_ID(655953908, 849023086))
+        {
+            // (What the material says about itself is only for the viewport.)
+            m.opacity = 1.0f; m.selfIllum = rtV(0.0f, 0.0f, 0.0f); m.selfIllumAmt = 0.0f;
+        }
+        if (c == Class_ID(1890604853, 1242969684))        // Arch & Design (mi)
+        {
+            Color diff = PbColor(mtl, _T("diff_color"), t, Color(0.5f, 0.5f, 0.5f)) * PbFloat(mtl, _T("diff_weight"), t, 1.0f);
+            float refl = rtClamp01(PbFloat(mtl, _T("refl_weight"), t, 0.6f)), refr = rtClamp01(PbFloat(mtl, _T("refr_weight"), t, 0.0f));
+            float g = rtClamp01(PbFloat(mtl, _T("refl_gloss"), t, 1.0f)), gt = rtClamp01(PbFloat(mtl, _T("refr_gloss"), t, 1.0f));
+            Color rc = PbColor(mtl, _T("refl_color"), t, Color(1.0f, 1.0f, 1.0f)), tc = PbColor(mtl, _T("refr_color"), t, Color(1.0f, 1.0f, 1.0f));
+            bool metal = PbInt(mtl, _T("refl_metal"), t, 0) != 0;
+            m.model = RT_MODEL_PBR;
+            m.diffuse = ToRt(diff);
+            m.ior = PbFloat(mtl, _T("refr_ior"), t, 1.4f);
+            m.refl0 = PbFloat(mtl, _T("refl_func_low"), t, 0.2f) * refl;
+            m.refl90 = PbFloat(mtl, _T("refl_func_high"), t, 1.0f) * refl;
+            if (PbInt(mtl, _T("refl_func_fresnel"), t, 0))
+            {
+                float f = (m.ior - 1.0f) / rtMaxf(m.ior + 1.0f, 1e-3f);
+                m.refl0 = f * f * refl; m.refl90 = refl;
+            }
+            m.refl90 = rtMaxf(m.refl90, 1e-4f);
+            m.reflCol = ToRt(rc);
+            if (metal) m.flags |= RT_MF_REFLMETAL;
+            m.roughness = GlossToRough(g);
+            m.transmission = refr;
+            m.flags |= RT_MF_TRANSCOL;
+            m.transCol = ToRt(tc);
+            m.transRough = GlossToRough(gt);
+            if (PbInt(mtl, _T("refr_trans_on"), t, 0) && refr > 0.0f)
+            {
+                // Its translucency takes a share of the transparency.
+                float w = rtClamp01(PbFloat(mtl, _T("refr_transw"), t, 0.5f)) * refr;
+                m.translMix = w;
+                m.translucent = ToRt(PbColor(mtl, _T("refr_transc"), t, Color(0.7f, 0.5f, 0.2f))) * w;
+                m.transmission = refr * (1.0f - rtClamp01(PbFloat(mtl, _T("refr_transw"), t, 0.5f)));
+            }
+            if (PbInt(mtl, _T("self_illum_on"), t, 0))
+            {
+                RtVec3 e = ToRt(PbColor(mtl, _T("self_illum_color_filter"), t, Color(1.0f, 1.0f, 1.0f)));
+                if (!PbInt(mtl, _T("self_illum_color_mode"), t, 1)) e = e * rtFireColor(PbFloat(mtl, _T("self_illum_color_kelvin"), t, 6500.0f));
+                float s = PbInt(mtl, _T("self_illum_int_mode"), t, 1)
+                        ? PbFloat(mtl, _T("self_illum_int_physical"), t, 1500.0f) * kEmitScale * gMrPhysBoost
+                        : PbFloat(mtl, _T("self_illum_int_arbitrary"), t, 1.0f);
+                m.selfIllum = e * s; m.emissionStrength = s;
+                Slot(NamedMap(mtl, _T("self_illum_map"), _T("self_illum_map_on")), 1.0f, m.emissionMap, uvChannel);
+            }
+            float an = PbFloat(mtl, _T("anisotropy"), t, 1.0f);
+            if (an > 0.0f && fabsf(an - 1.0f) > 0.01f)
+            {
+                m.anisotropy = rtMinf(0.95f, 1.0f - rtMinf(an, 1.0f / an));
+                m.anisoRotation = (PbFloat(mtl, _T("anisoangle"), t, 0.0f) + (an < 1.0f ? 0.25f : 0.0f)) * 6.2831853f;      // (measured)
+            }
+            ColorSlot(NamedMap(mtl, _T("diff_color_map"), _T("diff_color_map_on")), m, uvChannel, vmap);
+            Slot(NamedMap(mtl, _T("cutout_map"), _T("cutout_map_on")), 1.0f, m.opacityMap, uvChannel);
+            BumpSlot(NamedMap(mtl, _T("bump_map"), _T("bump_map_on")), PbFloat(mtl, _T("bump_map_amt"), t, 0.3f), m, uvChannel);
+            // Its extras.
+            RtMatExtra x = NewExtra();
+            bool extra = false;
+            if (PbInt(mtl, _T("opts_round_corners_on"), t, 0))
+            {
+                x.roundR = PbFloat(mtl, _T("opts_round_corners_radius"), t, 0.0f);
+                if (PbInt(mtl, _T("opts_round_corners_any_mtl"), t, 0)) x.flags |= RT_X_ROUNDANY;
+                extra = extra || x.roundR > 0.0f;
+                GrLog(_T("    round corners, radius %.3g"), x.roundR);
+            }
+            if (PbInt(mtl, _T("opts_ao_on"), t, 0))
+            {
+                x.flags |= RT_X_AO;
+                x.aoDist = PbFloat(mtl, _T("opts_ao_distance"), t, 4.0f);
+                if (x.aoDist <= 0.0f) x.aoDist = 1e10f;
+                x.aoDark = ToRt(PbColor(mtl, _T("opts_ao_dark"), t, Color(0.2f, 0.2f, 0.2f)));
+                x.aoAmbient = PbInt(mtl, _T("opts_ao_use_global_ambient"), t, 0) ? rtV(0.0f, 0.0f, 0.0f)
+                            : ToRt(PbColor(mtl, _T("opts_ao_ambient"), t, Color(0.0f, 0.0f, 0.0f)));
+                extra = true;
+                GrLog(_T("    ambient occlusion within %.3g"), x.aoDist);
+            }
+            float fd = PbFloat(mtl, _T("refl_falloff_dist"), t, 0.0f);
+            if (PbInt(mtl, _T("refl_falloff_on"), t, 0) && fd > 0.0f)
+            {
+                x.flags |= RT_X_REFLDIST; x.reflDist = fd;
+                if (PbInt(mtl, _T("refl_falloff_color_on"), t, 0))
+                {
+                    x.flags |= RT_X_REFLDISTCOL;
+                    x.reflDistCol = ToRt(PbColor(mtl, _T("refl_falloff_color"), t, Color(0.2f, 0.2f, 0.2f)));
+                }
+                extra = true;
+            }
+            fd = PbFloat(mtl, _T("refr_falloff_dist"), t, 0.0f);
+            if (PbInt(mtl, _T("refr_falloff_on"), t, 0) && fd > 0.0f)
+            {
+                // Light is lost inside: to the colour after that distance, or to nearly nothing.
+                Color fc = PbInt(mtl, _T("refr_falloff_color_on"), t, 0) ? PbColor(mtl, _T("refr_falloff_color"), t, Color(0.2f, 0.2f, 0.2f)) : Color(0.02f, 0.02f, 0.02f);
+                m.absorb = rtV(powf(rtMaxf(fc.r, 1e-4f), 1.0f / fd), powf(rtMaxf(fc.g, 1e-4f), 1.0f / fd), powf(rtMaxf(fc.b, 1e-4f), 1.0f / fd));
+            }
+            x.diffRough = 0.72f * rtClamp01(PbFloat(mtl, _T("diff_rough"), t, 0.0f));    // (measured)
+            extra = extra || x.diffRough > 0.0f;
+            if (refr > 0.0f && PbInt(mtl, _T("opts_skip_inside"), t, 1)) m.flags |= RT_MF_SKIPINSIDE;
+            // Thin-walled: light goes straight through.
+            if (PbInt(mtl, _T("opts_1sided"), t, 0)) m.ior = 1.0f;
+            if (PbInt(mtl, _T("opts_backface_cull"), t, 0)) m.flags |= RT_MF_ONESIDED;
+            Slot(NamedMap(mtl, _T("refl_color_map"), _T("refl_color_map_on")), 1.0f, x.reflColMap, uvChannel);
+            Slot(NamedMap(mtl, _T("refl_gloss_map"), _T("refl_gloss_map_on")), 1.0f, x.reflGlossMap, uvChannel);
+            Slot(NamedMap(mtl, _T("refr_color_map"), _T("refr_color_map_on")), 1.0f, x.refrColMap, uvChannel);
+            Slot(NamedMap(mtl, _T("refr_gloss_map"), _T("refr_gloss_map_on")), 1.0f, x.refrGlossMap, uvChannel);
+            Slot(NamedMap(mtl, _T("add_color_map"), _T("add_color_map_on")), 1.0f, x.addMap, uvChannel);
+            if (m.translMix > 0.0f)
+                if (Texmap* tm = NamedMap(mtl, _T("refr_transc_map"), _T("refr_transc_map_on"))) TranslMap(tm, 1.0f, m, uvChannel);
+            extra = extra || rtSlotOn(x.reflColMap) || rtSlotOn(x.reflGlossMap) || rtSlotOn(x.refrColMap) || rtSlotOn(x.refrGlossMap) || rtSlotOn(x.addMap);
+            if (extra) SetExtra(m, x);
+            const TCHAR* skip[] = { _T("diff_rough_map"), _T("refr_ior_map"), _T("refr_transw_map"), _T("anisotropy_map"), _T("anisoangle_map"), _T("environment_map"),
+                                    _T("refl_falloff_color_map"), _T("refr_falloff_color_map"), _T("ao_dark_map"), _T("ao_ambient_map"), _T("radius_map"), _T("displacement_map") };
+            for (int k = 0; k < 12; k++)
+                if (PbTexmap(mtl, skip[k], t)) GrLog(_T("    %s: map in %s is not supported - ignored"), Describe(mtl).data(), skip[k]);
+            GrLog(_T("    as GPU PBR: reflectivity %.2f to %.2f, roughness %.2f, transparency %.2f (IOR %.2f)%s"), m.refl0, m.refl90, m.roughness, refr, m.ior, metal ? _T(", metal") : _T(""));
+            return true;
+        }
+        if (c == Class_ID(332471230, 1763586103))         // Architectural
+        {
+            m.model = RT_MODEL_PBR;
+            m.diffuse = ToRt(PbColor(mtl, _T("Diffuse"), t, Color(0.6f, 0.6f, 0.6f)));
+            m.ior = PbFloat(mtl, _T("ior"), t, 1.5f);
+            float f = (m.ior - 1.0f) / rtMaxf(m.ior + 1.0f, 1e-3f);
+            float shin = rtClamp01(PbPercent(mtl, _T("shininess"), t, 0.0f));
+            m.refl0 = f * f; m.refl90 = 1.0f; m.reflCol = rtV(1.0f, 1.0f, 1.0f);
+            // Measured from Scanline: the surroundings are mirrored from shininess 50
+            // on; the highlight gets wider below 100.
+            m.roughness = 0.45f * powf(1.0f - shin, 1.3f);
+            m.reflDim = 1.0f - rtSmoothstep(0.5f, 1.0f, shin);
+            m.transmission = rtClamp01(PbPercent(mtl, _T("transparency"), t, 0.0f));
+            m.translMix = rtClamp01(PbPercent(mtl, _T("Translucency"), t, 0.0f));
+            m.translucent = rtV(m.translMix, m.translMix, m.translMix);
+            float lum = PbFloat(mtl, _T("luminance"), t, 0.0f);
+            m.selfIllum = m.diffuse * (lum * kEmitScale);
+            ColorSlot(NamedMap(mtl, _T("diffuseMap"), _T("diffuseMapEnable")), m, uvChannel, vmap);
+            Slot(NamedMap(mtl, _T("cutoutMap"), _T("cutoutMapEnable")), PbPercent(mtl, _T("cutoutMapAmount"), t, 1.0f), m.opacityMap, uvChannel);
+            BumpSlot(NamedMap(mtl, _T("bumpMap"), _T("bumpMapEnable")), PbPercent(mtl, _T("bumpMapAmount"), t, 1.0f), m, uvChannel);
+            const TCHAR* skip[] = { _T("filterMap"), _T("shininessMap"), _T("luminanceMap"), _T("translucencyMap"), _T("intensityMap") };
+            for (int k = 0; k < 5; k++)
+                if (PbTexmap(mtl, skip[k], t)) GrLog(_T("    %s: map in %s is not supported - ignored"), Describe(mtl).data(), skip[k]);
+            GrLog(_T("    as GPU PBR: reflectivity %.2f, roughness %.2f, transparency %.2f (IOR %.2f), luminance %.0f cd/m2"), m.refl0, m.roughness, m.transmission, m.ior, lum);
+            return true;
+        }
+        if (c == Class_ID(655953908, 849023086))          // Raytrace
+        {
+            OldParams p(mtl);
+            if (!p.pb) return false;
+            Color diff = p.Col(_T("Diffuse"), t, Color(0.5f, 0.5f, 0.5f)), spec = p.Col(_T("Spec. Color"), t, Color(1.0f, 1.0f, 1.0f));
+            // Reflect: a colour, or an amount (Reflect Color On: 0 amount, 1 colour, 2 Fresnel).
+            int rmode = (int)p.Num(_T("Reflect Color On"), t, 1.0f), tmode = (int)p.Num(_T("Transparency Color On"), t, 1.0f);
+            float ra = p.Num(_T("Reflect amount"), t, 0.0f), ta = p.Num(_T("Transparency Amount"), t, 0.0f);
+            if (ra > 1.0f) ra *= 0.01f;
+            if (ta > 1.0f) ta *= 0.01f;
+            Color refl = rmode == 0 ? Color(ra, ra, ra) : p.Col(_T("Reflect"), t, Color(0.0f, 0.0f, 0.0f));
+            Color trans = tmode == 0 ? Color(ta, ta, ta) : p.Col(_T("Transparecy"), t, Color(0.0f, 0.0f, 0.0f));
+            float rm = rtMax3(ToRt(refl)), tm = rtClamp01(rtMax3(ToRt(trans)));
+            float level = p.Num(_T("Specular Level"), t, 50.0f), gloss = p.Num(_T("Glossiness"), t, 40.0f);
+            if (level > 10.0f) level *= 0.01f;          // (kept as fractions, shown as percent)
+            if (gloss > 1.0f) gloss *= 0.01f;
+            m.ior = p.Num(_T("Index of Refraction"), t, 1.55f);
+            m.selfIllum = ToRt(p.Col(_T("Luminosity"), t, Color(0.0f, 0.0f, 0.0f)));
+            m.selfIllumAmt = 0.0f;
+            m.opacity = 1.0f;
+            if (tm > 0.0f)
+            {
+                m.model = RT_MODEL_PBR;
+                m.diffuse = ToRt(diff);
+                m.transmission = tm;
+                m.flags |= RT_MF_TRANSCOL;
+                m.transCol = ToRt(trans) * (1.0f / tm);
+                m.transRough = 0.0f; m.roughness = 0.0f;
+                float f = (m.ior - 1.0f) / rtMaxf(m.ior + 1.0f, 1e-3f);
+                m.refl0 = rtMaxf(rm, rmode == 2 || rm <= 0.0f ? f * f : 0.0f);
+                m.refl90 = rtMaxf(1.0f * (rmode == 2 ? 1.0f : m.refl0), 1e-4f); m.reflCol = rm > 0.0f ? ToRt(refl) * (1.0f / rm) : rtV(1.0f, 1.0f, 1.0f);
+            }
+            else
+            {
+                m.diffuse = ToRt(diff) * (1.0f - rtClamp01(rm));
+                m.specular = rm > 0.0f ? ToRt(refl) * (1.0f / rm) : ToRt(spec);
+                m.specLevel = level * 0.82f;            // (both measured: probes/mtl_refs.ms, "ray")
+                m.specExp = 1.8f * powf(2.0f, 1.0f + 10.0f * rtClamp01(gloss));
+                m.reflectAmt = rtClamp01(rm);
+                m.opacity = 1.0f;
+            }
+            for (int k = 0; k < mtl->NumSubTexmaps(); k++)
+            {
+                Texmap* tx = mtl->GetSubTexmap(k);
+                if (!tx || !mtl->SubTexmapOn(k)) continue;
+                TSTR n = mtl->GetSubTexmapSlotName(k);
+                if (_tcsnicmp(n.data(), _T("Diffuse"), 7) == 0) ColorSlot(tx, m, uvChannel, vmap);
+                else if (_tcsnicmp(n.data(), _T("Bump"), 4) == 0) BumpSlot(tx, PbPercent(mtl, _T("bumpMapAmount"), t, 0.3f), m, uvChannel);
+                else if (_tcsnicmp(n.data(), _T("Opacity"), 7) == 0) Slot(tx, 1.0f, m.opacityMap, uvChannel);
+                else GrLog(_T("    %s: map in %s is not supported - ignored"), Describe(mtl).data(), n.data());
+            }
+            GrLog(_T("    Raytrace: reflect %.2f, transparency %.2f (IOR %.2f)"), rm, tm, m.ior);
+            return true;
+        }
+        return false;
+    }
+    // Glossiness (mental ray's, Architectural's shininess) as roughness (matched by eye and
+    // measure against their own renderers: tests\probes\mtl_refs.ms).
+    static float GlossToRough(float g)
+    {
+        float k = 1.0f - g;
+        return k * (0.3f + 0.7f * k * k);
     }
 
     int FromMtl(Mtl* mtl)
@@ -1513,6 +2266,15 @@ struct MaterialTable
 
         Interval valid = FOREVER;
         mtl->Update(t, valid);
+        {
+            int id = mtl->ClassID() == Class_ID(MATTE_CLASS_ID, 0) ? FromMatte(mtl) : FromMix(mtl);
+            if (id >= 0)
+            {
+                byMtl[mtl] = id;
+                if (mtl->GetGBufID()) data.matGbuf[id] = mtl->GetGBufID();
+                return id;
+            }
+        }
 
         RtMaterial m;
         InitMaterial(m);
@@ -1539,6 +2301,7 @@ struct MaterialTable
 
         int uvChannel = -1;
         Texmap* vmap = NULL;
+        unsigned char gflags = 0;
         GrLog(_T("  material %s"), Describe(mtl).data());
         curIor = 1.5f;
         if (mtl->ClassID() == Class_ID(DMTL_CLASS_ID, 0))
@@ -1600,6 +2363,26 @@ struct MaterialTable
             int prio = 0;
             pb->GetValue(pbr_priority, t, prio, iv);
             m.priority = prio;
+            // Flakes, thin film, hair.
+            float flakes = 0.0f, flakeSize = 0.1f, film = 0.0f, filmVary = 0.0f;
+            int hair = 0;
+            pb->GetValue(pbr_flakes, t, flakes, iv);
+            pb->GetValue(pbr_flake_size, t, flakeSize, iv);
+            pb->GetValue(pbr_film, t, film, iv);
+            pb->GetValue(pbr_film_vary, t, filmVary, iv);
+            pb->GetValue(pbr_hair, t, hair, iv);
+            if (flakes > 0.0f || film > 0.0f || hair > 0)
+            {
+                RtMatExtra x = NewExtra();
+                x.flakes = rtClamp01(flakes); x.flakeSize = rtMaxf(flakeSize, 1e-4f);
+                x.flakeTilt = 0.35f; x.flakeAlpha = 0.04f;
+                x.flakeCol = ToRt(base) * 0.4f + rtV(0.5f, 0.5f, 0.5f);
+                x.flags |= RT_X_FLAKEENV;
+                x.filmNm = film; x.filmVary = filmVary;
+                x.hair = hair < 0 ? 0 : (hair > 2 ? 2 : hair);
+                SetExtra(m, x);
+                GrLog(_T("    flakes %.2f (%.3g units), thin film %.0f nm, hair %d"), flakes, flakeSize, film, x.hair);
+            }
             if (prio > 0) GrLog(_T("    nesting priority %d"), prio);
             if (sheen > 0.0f || coat > 0.0f || sss > 0.0f || disp > 0.0f)
                 GrLog(_T("    sheen %.2f, coat %.2f (rough %.2f), subsurface %.3g, dispersion %.3f"), sheen, coat, coatRough, sss, disp);
@@ -1656,10 +2439,20 @@ struct MaterialTable
             GrLog(_T("    PBR: metallic %.2f, roughness %.2f, transmission %.2f, emission x%.2f, normal map %s"),
                   metal, rough, trans, estr, rtSlotOn(m.normalMap) ? _T("yes") : _T("no"));
         }
+        else if (FromOtherMtl(mtl, m, uvChannel, vmap) || FromToonOrMr(mtl, m, uvChannel, vmap)) {}
         else if (mtl->ClassID() == Class_ID(DMTL_CLASS_ID, 0))
         {
             StdMat2* sm = static_cast<StdMat2*>(mtl);
             Texmap* tex; float amt;
+            if (sm->GetWire())
+            {
+                m.flags |= RT_MF_WIRE | RT_MF_VARY | (sm->GetWireUnits() ? RT_MF_WIREUNITS : 0);
+                m.wireSize = sm->GetWireSize(t);
+            }
+            m.opacFall = rtClamp01(sm->GetOpacFalloff(t));
+            if (m.opacFall > 0.0f) m.flags |= RT_MF_VARY | (sm->GetFalloffOut() ? RT_MF_FALLOUT : 0);
+            if (sm->IsFaceted()) gflags |= MG_FACETED;
+            if (sm->GetFaceMap()) { gflags |= MG_FACEMAP; }
 
             if (GetSlot(sm, ID_DI, tex, amt))
             {
@@ -1674,6 +2467,16 @@ struct MaterialTable
                 Slot(tex, amt, m.opacityMap, uvChannel);
             if (GetSlot(sm, ID_SS, tex, amt))
                 Slot(tex, amt, m.specLevelMap, uvChannel);
+            if (GetSlot(sm, ID_SP, tex, amt) && Slot(tex, amt, m.metalMap, uvChannel) == SLOT_TEXTURE)
+                m.flags |= RT_MF_STDMAPS;
+            if (GetSlot(sm, ID_SH, tex, amt) && Slot(tex, amt, m.roughMap, uvChannel) == SLOT_TEXTURE)
+                m.flags |= RT_MF_STDMAPS;
+            if (GetSlot(sm, ID_SI, tex, amt) && Slot(tex, amt, m.emissionMap, uvChannel) == SLOT_TEXTURE && !mtl->GetSelfIllumColorOn())
+                m.flags |= RT_MF_SIMAP;
+            if (GetSlot(sm, ID_FI, tex, amt))
+                GrLog(_T("    %s: map in Filter Color is not supported - ignored"), Describe(mtl).data());
+            if (GetSlot(sm, ID_RL, tex, amt) && !IsRayMap(tex))
+                GrLog(_T("    %s: map %s in Reflection is not supported (only Raytrace, Reflect/Refract and Flat Mirror) - ignored"), Describe(mtl).data(), Describe(tex).data());
             // Ray-traced reflection/refraction: Raytrace, Reflect/Refract
             // and Flat Mirror maps.
             if (GetSlot(sm, ID_RL, tex, amt) && IsRayMap(tex))
@@ -1701,12 +2504,24 @@ struct MaterialTable
                     else if (_tcsicmp(cn.data(), _T("Smoke")) == 0) m.bumpAmount *= 1.47f;
                     else if (_tcsicmp(cn.data(), _T("Dent")) == 0) m.bumpAmount *= 2.9f;
                     else if (_tcsicmp(cn.data(), _T("Cellular")) == 0) m.bumpAmount *= 0.8f;
+                    if (m.bumpMap.proc >= 0 && !HasXYZ(tex)) m.flags |= RT_MF_BUMP2D;
                 }
             }
             // Translucent Shader: light from behind shows through in the
             // translucent colour.
             if (Shader* sh = sm->GetShader())
             {
+                TSTR shn; sh->GetClassName(shn);
+                if (_tcsicmp(shn.data(), _T("Metal")) == 0 && !GetSlot(sm, ID_DI, tex, amt) && !(m.flags & RT_MF_STDMAPS))
+                {
+                    // Metal (SDK sample stdmtl.cpp): the level is taken from the
+                    // diffuse, the highlight has the diffuse colour (Beckmann).
+                    float r = rtMaxf(1.0f - shin, 0.03f);
+                    m.specular = m.diffuse;
+                    m.diffuse = m.diffuse * (1.0f - rtClamp01(m.specLevel));
+                    m.specExp = 2.0f / (r * r);
+                    m.specLevel *= 0.159f / (r * r);
+                }
                 Color tc = PbColor(sh, _T("translucentColor"), t, Color(0.0f, 0.0f, 0.0f));
                 Texmap* tmap = NULL; float tamt = 0.0f;
                 // Its map channel has no standard ID: find it by name.
@@ -1729,6 +2544,17 @@ struct MaterialTable
             }
         }
 
+        else
+        {
+            TSTR cls;
+            mtl->GetClassName(cls);
+            GrLog(_T("    %s: %s materials are not supported - only the diffuse colour is used"), Describe(mtl).data(), cls.data());
+        }
+        // Not 2-Sided: seen from the front only. Glass needs its back faces.
+        if (m.model == RT_MODEL_STANDARD && m.refractAmt <= 0.0f && !force2Side && !IsVRay(mtl)
+            && !(mtl->Requirements(-1) & MTLREQ_2SIDE))
+            m.flags |= RT_MF_ONESIDED;
+
         GrLog(_T("    opacity %.2f, reflect %.2f, refract %.2f (IOR %.2f), bump %.2f, UV channel %d"),
               m.opacity, m.reflectAmt, m.refractAmt, m.ior, m.bumpAmount, uvChannel);
         // Anisotropy follows the UVs: channel 1 when no map chose one.
@@ -1736,6 +2562,7 @@ struct MaterialTable
             uvChannel = 1;
         int id = Add(m, uvChannel, vmap);
         byMtl[mtl] = id;
+        geomFlags[id] = gflags;
         data.matGbuf[id] = mtl->GetGBufID();
         return id;
     }
@@ -1799,6 +2626,7 @@ struct MaterialTable
         m.noShadow = 1;
         int id = Add(m, channel[base], vertexMap[base]);
         data.matGbuf[id] = data.matGbuf[base];
+        geomFlags[id] = geomFlags[base];
         noShadowOf[base] = id;
         return id;
     }
@@ -1811,13 +2639,30 @@ struct MaterialTable
         int depth = 0;
         while (mtl && depth++ < 8)
         {
+            Mtl* sub = NULL;
             if (mtl->IsMultiMtl())
             {
                 int n = mtl->NumSubMtls();
-                mtl = n > 0 ? mtl->GetSubMtl(matID % n) : NULL;
-                continue;
+                sub = n > 0 ? mtl->GetSubMtl(matID % n) : NULL;
+                // Switched off in the Multi/Sub-Object material (its lists may be in another order).
+                IParamBlock2 *pi, *pe; ParamID ii, ie;
+                int ni = PbTabCount(mtl, _T("materialIDList"), pi, ii), ne = PbTabCount(mtl, _T("mapEnabled"), pe, ie);
+                for (int k = 0; sub && k < ni && k < ne; k++)
+                {
+                    int id = 0, on = 1;
+                    Interval iv = FOREVER;
+                    pi->GetValue(ii, t, id, iv, k);
+                    if (id != matID % n) continue;
+                    pe->GetValue(ie, t, on, iv, k);
+                    if (!on) sub = NULL;
+                    break;
+                }
             }
-            break;
+            else if (mtl->ClassID() == Class_ID(BAKE_SHELL_CLASS_ID, 0))       // Shell material: what it renders
+                sub = mtl->GetSubMtl(PbInt(mtl, _T("renderMtlIndex"), t, 0));
+            else break;
+            if (!sub) { mtl = NULL; wire = 0; break; }      // an empty slot is black, as in Max
+            mtl = sub;
         }
         int r = mtl ? FromMtl(mtl) : FromWireColor(wire);
         return noShadow ? Shadowless(r) : r;
@@ -1827,6 +2672,22 @@ struct MaterialTable
 //---------------------------------------------------------------------
 // Geometry
 //---------------------------------------------------------------------
+// Face Map: each face shows the whole map (from the Max SDK).
+static void FaceMapUV(Face& f, Point3* tv)
+{
+    static const float ta[3][2] = { { 0, 0 }, { 1, 0 }, { 1, 1 } }, tb[3][2] = { { 1, 1 }, { 0, 1 }, { 0, 0 } };
+    int hid = 2;
+    if (!(f.flags & EDGE_A)) hid = 0;
+    else if (!(f.flags & EDGE_B)) hid = 1;
+    int na = 2 - hid;
+    bool a = f.v[(hid + 2) % 3] < f.v[hid];
+    for (int i = 0; i < 3; i++)
+    {
+        tv[i] = a ? Point3(ta[na][0], ta[na][1], 0.0f) : Point3(tb[na][0], tb[na][1], 0.0f);
+        na = (na + 1) % 3;
+    }
+}
+
 // closeMesh / closeTm / closeOut (optional, motion blur of shape-changing
 // objects): the same mesh at shutter close; its triangles go to closeOut,
 // one for each triangle added to out.
@@ -1847,7 +2708,7 @@ static void ExportMesh(INode* node, Mesh& mesh, const Matrix3& tm, Mtl* mtl, DWO
     const int ord[3] = { 0, tm.Parity() ? 2 : 1, tm.Parity() ? 1 : 2 };
 
     // Render elements (Object ID): which Max object this is.
-    const int tag = out.AddTag(node ? node->GetGBufID() : 0, wire);
+    const int tag = out.AddTag(node ? node->GetGBufID() : 0, wire, node);
 
     // World -> object transform, for object-space procedural maps.
     // (Max matrices are row-vector: p' = p * M.)
@@ -1898,7 +2759,16 @@ static void ExportMesh(INode* node, Mesh& mesh, const Matrix3& tm, Mtl* mtl, DWO
         RtTriUV uv;
         memset(&uv, 0, sizeof(uv));
         int ch = mats.channel[tri.material];
-        if (ch >= 0 && mesh.mapSupport(ch) && mesh.mapFaces(ch) && mesh.mapVerts(ch))
+        const int gflags = mats.geomFlags[tri.material];
+        if (gflags & MaterialTable::MG_FACEMAP)
+        {
+            Point3 tv[3];
+            FaceMapUV(fc, tv);
+            uv.u0 = tv[0].x; uv.v0 = tv[0].y;
+            uv.u1 = tv[ord[1]].x; uv.v1 = tv[ord[1]].y;
+            uv.u2 = tv[ord[2]].x; uv.v2 = tv[ord[2]].y;
+        }
+        else if (ch >= 0 && mesh.mapSupport(ch) && mesh.mapFaces(ch) && mesh.mapVerts(ch))
         {
             const TVFace& tf = mesh.mapFaces(ch)[f];
             const UVVert* mv = mesh.mapVerts(ch);
@@ -1911,7 +2781,7 @@ static void ExportMesh(INode* node, Mesh& mesh, const Matrix3& tm, Mtl* mtl, DWO
         DWORD sg = fc.smGroup;
         for (int k = 0; k < 3; k++)
         {
-            if (sg == 0)
+            if (sg == 0 || (gflags & MaterialTable::MG_FACETED))
             {
                 n[k] = fn[f];
             }
@@ -1932,7 +2802,11 @@ static void ExportMesh(INode* node, Mesh& mesh, const Matrix3& tm, Mtl* mtl, DWO
         RtTriShade sh;
         sh.n0 = rtOctEncode(n[0]); sh.n1 = rtOctEncode(n[1]); sh.n2 = rtOctEncode(n[2]);
         sh.object = objIndex;
-        sh.tag = tag;
+        // Hidden edges (Wire): between our corners 0-1, 1-2, 2-0.
+        int hide = 0;
+        for (int k = 0; k < 3; k++)
+            if (!fc.getEdgeVis(ord[1] == 1 ? k : 2 - k)) hide |= 1 << k;
+        sh.tag = tag | (hide << 28);
 
         // 3D procedural diffuse map: evaluate at the three corners.
         Texmap* vmap = mats.vertexMap[tri.material];
@@ -2006,6 +2880,13 @@ static bool IsStandardLight(Object* obj)
         || id == Class_ID(TDIR_LIGHT_CLASS_ID, 0);
 }
 
+static void ClearLight(RtLight& L)
+{
+    memset(&L, 0, sizeof(L));
+    L.excl = L.projTex = L.group = -1;
+    L.shDens = 1.0f;
+}
+
 // Returns false if the light contributes nothing (off, or ambient-only,
 // in which case its colour is added to 'ambient').
 static bool ConvertLight(const LightState& ls, const Matrix3& tm, RtLight& L, RtVec3& ambient)
@@ -2018,7 +2899,7 @@ static bool ConvertLight(const LightState& ls, const Matrix3& tm, RtLight& L, Rt
         return false;
     }
 
-    memset(&L, 0, sizeof(L));
+    ClearLight(L);
     L.color = color;
     L.pos = ToRt(tm.GetTrans());
     L.dir = rtNormalize(-ToRt(tm.GetRow(2)));
@@ -2330,116 +3211,6 @@ static void WebDistribution(Object* obj, const Matrix3& tm, RtLight& L, std::vec
     GrLog(_T("  IES web file %s: %s"), fn, info.data());
 }
 
-//---------------------------------------------------------------------
-// Scene walk
-//---------------------------------------------------------------------
-// Volume Light: its lights are matched to the exported lights after the
-// scene walk (ExportFog runs first). s_lightNodes runs parallel to
-// out.lights.
-static std::vector<INode*> s_lightNodes;
-// Daylight: the IES Sky (cloud cover, its uniform brightness) and the IES
-// Sun's direction, turned into a CIE sky after the scene walk.
-static bool   s_iesSky = false, s_haveSun = false;
-static float  s_skyCover = 0.0f;
-static RtVec3 s_skyBase, s_sunDir;
-struct VlPending { int fog; std::vector<INode*> nodes; };
-static std::vector<VlPending> s_vlPending;
-
-//---------------------------------------------------------------------
-// mr Sun / mr Sky / mr Physical Sky (mental ray's physical sun and sky).
-// Max cannot evaluate them, so GPU Render has its own model, fitted to
-// mental ray renders of Max 2009 (tests\probes\mrsky_fit.ms, mrsun_fit.ms):
-//  - Sky: Preetham et al. 1999 with turbidity T = 2 + haze. Brightness uses
-//    Preetham's distribution with the angle to the sun capped at 90 degrees
-//    and zenith luminance 2.0954 (4.0453 T - 4.9710) tan(chi) render units;
-//    colour uses Preetham's zenith chromaticity with refitted distribution
-//    coefficients and a fitted XYZ -> RGB matrix (within 2% above 12 degrees
-//    of sun height; green within 1%).
-//  - Below the horizon: ground colour x (sky + sun light on a level
-//    surface) / pi. Sun below the horizon: no sky (mental ray: 0.1%).
-//  - Sun: normal irradiance per channel E0 exp(-m (tau0 + k beta)), air mass
-//    m (Kasten-Young), beta = 0.04608 T - 0.04586 (within 1-2%).
-//  - Red/Blue Tint r: red x (1 + r), blue x (1 - r); Saturation s: luminance
-//    (Rec. 709) + s (colour - luminance); Multiplier scales the sky only.
-//---------------------------------------------------------------------
-struct MrSkySettings { float mult, haze, red, sat; RtVec3 ground; };
-static bool s_mrSky = false;           // an mr Sky light is on
-static bool s_mrEnv = false;           // the environment map is mr Physical Sky
-static Animatable* s_mrEnvMap = NULL;  // ... that map (its sun disc settings)
-static bool s_mrSunFound = false;      // an mr Sun exists (its direction is known)
-static RtVec3 s_mrSunDir;              // towards the sun
-static MrSkySettings s_mrSkyS, s_mrEnvS;
-struct MrSunPending { int light; float mult; int inherit; float haze, red, sat; };
-static std::vector<MrSunPending> s_mrSuns;
-
-static float MrPerez(float th, float g, const float* c)
-{
-    return (1.0f + c[0] * expf(c[1] / rtMaxf(cosf(th), 1e-3f))) * (1.0f + c[2] * expf(c[3] * g) + c[4] * cosf(g) * cosf(g));
-}
-
-// Sky radiance (render units, before tint and multiplier) for a direction
-// above the horizon; sun = towards the sun (above the horizon).
-static RtVec3 MrSkyRgb(float T, RtVec3 sun, RtVec3 d)
-{
-    static const float px[10] = { -0.018856f, -0.238841f, -0.063697f, 0.003525f, 0.000461f, 0.228784f, -0.097877f, -0.583879f, -0.003036f, 0.082756f };
-    static const float py[10] = { -0.016309f, -0.261022f, -0.114551f, 0.052991f, -0.010557f, 0.211091f, -0.05578f, -1.905262f, -0.012343f, 0.048334f };
-    static const float M[9] = { 2.21456f, -0.659011f, -0.436915f, -0.641951f, 1.594126f, 0.025122f, -0.08823f, -0.099891f, 1.085121f };
-    const float kPi = 3.14159265358979f;
-    float cY[5] = { 0.1787f * T - 1.4630f, -0.3554f * T + 0.4275f, -0.0227f * T + 5.3251f, 0.1206f * T - 2.5771f, -0.0670f * T + 0.3703f };
-    float cx[5], cy[5];
-    for (int i = 0; i < 5; i++) { cx[i] = px[2 * i] * T + px[2 * i + 1]; cy[i] = py[2 * i] * T + py[2 * i + 1]; }
-    float ths = acosf(rtMinf(1.0f, rtMaxf(-1.0f, sun.z)));
-    float th = acosf(rtMinf(1.0f, rtMaxf(-1.0f, d.z)));
-    float g = acosf(rtMinf(1.0f, rtMaxf(-1.0f, rtDot(d, sun))));
-    float gc = rtMinf(g, 0.5f * kPi);
-    float chi = (4.0f / 9.0f - T / 120.0f) * (kPi - 2.0f * ths);
-    float Yz = 2.0954f * (4.0453f * T - 4.9710f) * tanf(chi);
-    float t3 = ths * ths * ths, t2 = ths * ths;
-    float xz = (0.00166f * t3 - 0.00375f * t2 + 0.00209f * ths) * T * T
-             + (-0.02903f * t3 + 0.06377f * t2 - 0.03202f * ths + 0.00394f) * T
-             + (0.11693f * t3 - 0.21196f * t2 + 0.06052f * ths + 0.25886f);
-    float yz = (0.00275f * t3 - 0.00610f * t2 + 0.00317f * ths) * T * T
-             + (-0.04214f * t3 + 0.08970f * t2 - 0.04153f * ths + 0.00516f) * T
-             + (0.15346f * t3 - 0.26756f * t2 + 0.06670f * ths + 0.26688f);
-    float Y = Yz * MrPerez(th, gc, cY) / MrPerez(0.0f, ths, cY);
-    float x = xz * MrPerez(th, g, cx) / MrPerez(0.0f, ths, cx);
-    float y = yz * MrPerez(th, g, cy) / MrPerez(0.0f, ths, cy);
-    if (y <= 1e-4f || Y <= 0.0f) return rtV(0.0f, 0.0f, 0.0f);
-    float X = x / y * Y, Z = (1.0f - x - y) / y * Y;
-    return rtV(rtMaxf(0.0f, M[0] * X + M[1] * Y + M[2] * Z), rtMaxf(0.0f, M[3] * X + M[4] * Y + M[5] * Z),
-               rtMaxf(0.0f, M[6] * X + M[7] * Y + M[8] * Z));
-}
-
-// The sun's light on a surface facing it (render units), sun height in
-// degrees; 0 below the horizon.
-static RtVec3 MrSunRgb(float altDeg, float T)
-{
-    if (altDeg <= 0.0f) return rtV(0.0f, 0.0f, 0.0f);
-    static const float p[9] = { 269.4776f, 0.1076f, 1.8905f, 267.1553f, 0.1299f, 2.1624f, 244.1817f, 0.1936f, 2.6404f };
-    float m = 1.0f / (sinf(altDeg * 0.0174533f) + 0.50572f * powf(altDeg + 6.07995f, -1.6364f));
-    float beta = 0.04608f * T - 0.04586f;
-    return rtV(p[0] * expf(-m * (p[1] + p[2] * beta)), p[3] * expf(-m * (p[4] + p[5] * beta)), p[6] * expf(-m * (p[7] + p[8] * beta)));
-}
-
-static RtVec3 MrTint(RtVec3 c, float red, float sat)
-{
-    c = rtV(c.x * (1.0f + red), c.y, c.z * (1.0f - red));
-    float l = 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z;
-    return rtV(rtMaxf(0.0f, l + sat * (c.x - l)), rtMaxf(0.0f, l + sat * (c.y - l)), rtMaxf(0.0f, l + sat * (c.z - l)));
-}
-
-static MrSkySettings MrReadSky(Animatable* a, TimeValue t)
-{
-    MrSkySettings s;
-    s.mult = PbFloat(a, _T("Multiplier"), t, 1.0f);
-    s.haze = rtMaxf(0.0f, rtMinf(15.0f, PbFloat(a, _T("Haze"), t, 0.0f)));
-    s.red = PbFloat(a, _T("Redness"), t, 0.0f);
-    s.sat = PbFloat(a, _T("Saturation"), t, 1.0f);
-    Color gc = PbColor(a, _T("Ground_Color"), t, Color(0.2f, 0.2f, 0.2f));
-    s.ground = rtV(gc.r, gc.g, gc.b);
-    return s;
-}
-
 // Max's View for GetRenderMesh: with it objects build the mesh they render
 // with, as for Scanline - displacement mapping (a Disp Approx modifier, or
 // an Editable Mesh / Poly's displacement approximation, with the
@@ -2479,11 +3250,155 @@ struct Walker
     MaterialTable mats;
 
     Walker(const ExportInput& i, RtSceneData& o, ExportStats& s)
-        : in(i), out(o), stats(s), mats(o, i.t, i.view->affineTM), view(i)
+        : in(i), out(o), stats(s), mats(o, i.t, i.view->affineTM), lightObjects(0), view(i)
     {
+        mats.force2Side = i.rp->force2Side != FALSE;
+        float w = 0.0f;
+        if (MxsNumber(_T("if rendForceWireframe then 1 else 0"), w) && w != 0.0f)
+        {
+            mats.forceWire = true;
+            if (MxsNumber(_T("rendWireThickness"), w)) mats.forceWireSize = w;
+        }
         camPos = Inverse(i.view->affineTM).GetTrans();
     }
 
+    int lightObjects;       // lights in the scene, also those switched off
+    struct LightList { size_t light; ExclList* list; };
+    std::vector<LightList> lists;       // lights with an Exclude / Include list
+    std::map<Object*, int> lightGroup;  // light mixer: instances of a light share an image
+    std::map<Texmap*, int> projTex;     // Projector Maps, as textures
+
+    // Light mixer: the image this light's share goes to (the last one is
+    // for all lights beyond the first seven).
+    int Group(INode* node, Object* obj)
+    {
+        if (!in.lightMixer) return -1;
+        std::map<Object*, int>::iterator it = lightGroup.find(obj);
+        if (it != lightGroup.end()) return it->second;
+        int g = (int)out.groupNames.size();
+        if (g >= RT_MAX_GROUPS) { g = RT_MAX_GROUPS - 1; out.groupNames[g] = "Other lights"; out.groupNodes[g] = NULL; }
+        else { out.groupNames.push_back(GrNarrow(node->GetName())); out.groupNodes.push_back(node); }
+        lightGroup[obj] = g;
+        return g;
+    }
+
+    // What the lights of Max have in common: lists, what they affect, shadow
+    // colour, projector, motion.
+    void LightExtras(INode* node, Object* obj, const Matrix3& tm, RtLight& L)
+    {
+        const TimeValue t = in.t;
+        L.group = Group(node, obj);
+        const bool standard = IsStandardLight(obj);
+        if (standard || obj->IsSubClassOf(LIGHTSCAPE_LIGHT_CLASS))
+        {
+            GenLight* gl = static_cast<GenLight*>(obj);
+            ExclList& xl = gl->GetExclusionList();
+            if (xl.Count() > 0 || xl.TestFlag(NT_INCLUDE))      // (an empty Include list: lights nothing)
+            {
+                LightList l = { out.lights.size(), &xl };
+                lists.push_back(l);
+            }
+            if (!gl->GetAffectDiffuse()) L.flags |= RT_LF_NODIFFUSE;
+            if (!gl->GetAffectSpecular()) L.flags |= RT_LF_NOSPECULAR;
+            if (standard)
+            {
+                Point3 sc = gl->GetShadColor(t);
+                L.shColor = ToRt(sc);
+                L.shDens = gl->GetShadMult(t);
+                // (With GI, one-sided walls keep the light out as before.)
+                float two = 1.0f;
+                if (L.shadows && !in.gi)
+                {
+                    TCHAR cmd[160];
+                    _stprintf(cmd, _T("(maxOps.getNodeByHandle %u).shadowGenerator.twoSidedShadows"), (unsigned)node->GetHandle());
+                    if (MxsNumber(cmd, two) && two == 0.0f) L.flags |= RT_LF_ONESIDED;
+                }
+            }
+            Texmap* pm = gl->GetProjector() ? gl->GetProjMap() : NULL;
+            if (pm)
+            {
+                std::map<Texmap*, int>::iterator it = projTex.find(pm);
+                if (it == projTex.end())
+                {
+                    PrepareTexmap(pm, t);
+                    int ti = mats.Bake2D(pm);
+                    if (ti < 0) GrLog(_T("  projector map %s: could not be evaluated - ignored"), Describe(pm).data());
+                    it = projTex.insert(std::make_pair(pm, ti)).first;
+                }
+                L.projTex = it->second;
+                RtVec3 X = rtNormalize(ToRt(tm.GetRow(0))), Y = rtNormalize(ToRt(tm.GetRow(1)));
+                float asp = gl->GetAspect(t);
+                if (asp <= 0.0f || gl->GetSpotShape() == CIRCLE_LIGHT) asp = 1.0f;
+                float r = 1.0f;
+                if (L.type == RT_LIGHT_SPOT) r = tanf(acosf(rtMaxf(-1.0f, rtMinf(1.0f, L.fall))));
+                else if (L.type == RT_LIGHT_DIRECT) r = L.fall;
+                r = rtMaxf(r, 1e-4f);
+                if (L.type == RT_LIGHT_OMNI) { L.projX = X; L.projY = Y; }
+                else { L.projX = X * (1.0f / r); L.projY = Y * (asp / r); }
+                GrLog(_T("  projector map %s"), Describe(pm).data());
+            }
+        }
+        // Motion blur: where the light is at shutter open and close.
+        if (in.shutter > 0.0f)
+        {
+            TimeValue half = (TimeValue)(in.shutter * 0.5f * GetTicksPerFrame() + 0.5f);
+            if (half > 0)
+            {
+                Matrix3 m0 = node->GetObjTMAfterWSM(t - half), m1 = node->GetObjTMAfterWSM(t + half);
+                float d = 0.0f;
+                for (int r = 0; r < 4; r++) d += Length(m0.GetRow(r) - m1.GetRow(r));
+                if (d > 1e-4f)
+                {
+                    const RtVec3 x = L.ax, y = L.ay;
+                    const Matrix3 inv = Inverse(tm);
+                    Matrix3* m[2] = { &m0, &m1 };
+                    RtVec3 pos[2], dir[2], ax[2], ay[2];
+                    for (int k = 0; k < 2; k++)
+                    {
+                        Matrix3 rel = inv * *m[k];       // from the frame's place to this one
+                        rel.NoTrans();
+                        pos[k] = ToRt(m[k]->GetTrans());
+                        dir[k] = rtNormalize(-ToRt(m[k]->GetRow(2)));
+                        ax[k] = ToRt(VectorTransform(rel, Point3(x.x, x.y, x.z)));
+                        ay[k] = ToRt(VectorTransform(rel, Point3(y.x, y.y, y.z)));
+                    }
+                    L.moving = 1;
+                    L.pos = pos[0]; L.dir = dir[0]; L.ax = ax[0]; L.ay = ay[0];
+                    L.posB = pos[1]; L.dirB = dir[1]; L.axB = ax[1]; L.ayB = ay[1];
+                    stats.moving++;
+                    GrLog(_T("  moves %.1f units during the shutter"), rtLength(pos[1] - pos[0]));
+                }
+            }
+        }
+    }
+
+    // After the walk: two bits per object and list (RtScene::lightMask).
+    void LightLists()
+    {
+        int used = 0;
+        for (size_t k = 0; k < lists.size(); k++)
+        {
+            if (used >= 32) { GrLog(_T("Lights: more than 32 Exclude / Include lists are not supported - the others are ignored")); break; }
+            ExclList& xl = *lists[k].list;
+            const bool incl = xl.TestFlag(NT_INCLUDE) != 0, ill = xl.TestFlag(NT_AFFECT_ILLUM) != 0, sh = xl.TestFlag(NT_AFFECT_SHADOWCAST) != 0;
+            if (out.lightMask.empty()) out.lightMask.assign(out.tagNode.size() * 2, 0u);
+            int off = 0;
+            for (size_t g = 0; g < out.tagNode.size(); g++)
+            {
+                INode* n = static_cast<INode*>(out.tagNode[g]);
+                bool in_ = n && xl.FindNode(n) >= 0;
+                if (in_ != incl)
+                {
+                    if (ill) out.lightMask[g * 2] |= 1u << used;
+                    if (sh) out.lightMask[g * 2 + 1] |= 1u << used;
+                    off++;
+                }
+            }
+            out.lights[lists[k].light].excl = used++;
+            GrLog(_T("Light list %d: %s, %d object(s) left out of %s"), used, incl ? _T("Include") : _T("Exclude"), off,
+                  ill && sh ? _T("light and shadows") : (ill ? _T("light") : _T("shadows")));
+        }
+    }
     GrView view;
 
     // The object's render-time mesh (GetRenderMesh, see GrView); del: the
@@ -2539,6 +3454,15 @@ struct Walker
         if (!node->IsRootNode())
         {
             ObjectState os = node->EvalWorldState(in.t);
+            // A mapped material on an object without mapping coordinates: Max
+            // switches its Generate Mapping Coordinates on when it renders.
+            Mtl* mtl = node->GetMtl();
+            if (mtl && RenderableGeom(node, os) && !os.obj->HasUVW() && (mtl->Requirements(-1) & MTLREQ_UV))
+            {
+                Object* base = node->GetObjectRef() ? node->GetObjectRef()->FindBaseObject() : os.obj;
+                if (base && !base->HasUVW()) base->SetGenUVW(TRUE);
+                os = node->EvalWorldState(in.t);
+            }
             if (RenderableGeom(node, os))
                 useCount[InstKey(os.obj, node->GetMtl())]++;
         }
@@ -2646,7 +3570,7 @@ struct Walker
         }
         int objIndex = (int)out.objects.size();
         out.objects.push_back(ob);
-        out.AddInstance(mesh, ident, ident, objIndex, out.AddTag(node->GetGBufID(), node->GetWireColor()), -1);
+        out.AddInstance(mesh, ident, ident, objIndex, out.AddTag(node->GetGBufID(), node->GetWireColor(), node), -1);
         GrLog(_T("object \"%s\": %d tris, changes shape (motion blur), material %s"), node->GetName(),
               (int)local.tris.size(), Describe(node->GetMtl()).data());
         stats.objects++;
@@ -2676,7 +3600,7 @@ struct Walker
             if (!pe->GetParticleShapeByIndex(i) || !pe->GetParticleTMByIndex(i)) return false;
         std::map<Mesh*, std::pair<int, int> > shapes;    // shape -> (mesh, tris)
         int placed = 0;
-        int tag = out.AddTag(node->GetGBufID(), node->GetWireColor());
+        int tag = out.AddTag(node->GetGBufID(), node->GetWireColor(), node);
         for (int i = 0; i < n; i++)
         {
             Mesh* sh = pe->GetParticleShapeByIndex(i);
@@ -2842,7 +3766,7 @@ struct Walker
         int objIndex = (int)out.objects.size();
         out.objects.push_back(ob);
         int motion = k ? out.AddMotion(k, k + 12, k + 24) : -1;
-        out.AddInstance(g.mesh, o2w, w2o, objIndex, out.AddTag(node->GetGBufID(), node->GetWireColor()), motion);
+        out.AddInstance(g.mesh, o2w, w2o, objIndex, out.AddTag(node->GetGBufID(), node->GetWireColor(), node), motion);
         g.placed++;
         if (!shared && k)
             GrLog(_T("object \"%s\": %d tris, moving (motion blur), material %s"), node->GetName(), g.tris,
@@ -2873,11 +3797,13 @@ struct Walker
         const TimeValue t = in.t;
         ObjectState os = node->EvalWorldState(t);
         if (!os.obj) return;
+        if (ExportVolumeNode(node, os, t, out)) return;     // smoke, fire
 
         switch (os.obj->SuperClassID())
         {
         case LIGHT_CLASS_ID:
         {
+            lightObjects++;
             if (IsVRay(os.obj))
             {
                 GrLog(_T("light \"%s\": V-Ray light, not supported - skipped"), node->GetName());
@@ -2938,7 +3864,7 @@ struct Walker
                 s_mrSunDir = rtNormalize(ToRt(tm.GetRow(2)));
                 if (!ls.on) return;
                 RtLight L;
-                memset(&L, 0, sizeof(L));
+                ClearLight(L);
                 L.type = RT_LIGHT_DIRECT;
                 L.pos = ToRt(tm.GetTrans());
                 L.dir = rtNormalize(-ToRt(tm.GetRow(2)));
@@ -2954,6 +3880,7 @@ struct Walker
                 p.red = PbFloat(os.obj, _T("redblueshift"), t, 0.0f);
                 p.sat = PbFloat(os.obj, _T("saturation"), t, 1.0f);
                 s_mrSuns.push_back(p);
+                L.group = Group(node, os.obj);
                 out.lights.push_back(L);
                 s_lightNodes.push_back(node);
                 stats.lights++;
@@ -3001,6 +3928,7 @@ struct Walker
             GrLog(_T("light \"%s\": %s, %s, colour x multiplier %.2f %.2f %.2f, shadows %s%s%s"),
                   node->GetName(), types[L.type], shapes[L.shape], L.color.x, L.color.y, L.color.z,
                   L.shadows ? _T("on") : _T("off"), L.atmos > 0.0f ? _T(", atmosphere shadows") : _T(""), L.emitCos ? _T(", diffuse (cosine) emission") : _T(""));
+            LightExtras(node, os.obj, node->GetObjTMAfterWSM(t), L);
             out.lights.push_back(L);
             s_lightNodes.push_back(node);
             stats.lights++;
@@ -3051,775 +3979,6 @@ struct Walker
     }
 };
 
-//---------------------------------------------------------------------
-// Environment
-//---------------------------------------------------------------------
-
-// Bakes the environment map: screen-mapped maps at render resolution,
-// everything else into a lat-long image matching rtDirToLatLong().
-static void BakeEnvironment(const ExportInput& in, RtSceneData& out, ExportStats& stats)
-{
-    Texmap* env = in.rp->envMap;
-    if (env && IsVRay(env))
-    {
-        GrLog(_T("Environment map %s: V-Ray map, not supported - skipped"), Describe(env).data());
-        stats.failedMaps++;
-        env = NULL;
-    }
-    if (!env) return;
-    // mr Physical Sky: Max cannot evaluate it (it bakes black); MakeMrSky
-    // builds it from its settings (or the mr Sky's, when it inherits them).
-    {
-        TSTR ecls;
-        env->GetClassName(ecls);
-        if (_tcsicmp(ecls.data(), _T("mr Physical Sky")) == 0)
-        {
-            s_mrEnv = true;
-            s_mrEnvMap = env;
-            s_mrEnvS = MrReadSky(env, in.t);
-            if (PbInt(env, _T("InheritFromSky"), in.t, 1) && s_mrSky) s_mrEnvS = s_mrSkyS;
-            return;
-        }
-    }
-    PrepareTexmap(env, in.t);
-
-    bool screen = false;
-    UVGen* g = env->GetTheUVGen();
-    if (g && g->IsStdUVGen())
-        screen = static_cast<StdUVGen*>(g)->GetCoordMapping(0) == UVMAP_SCREEN_ENV;
-
-    Matrix3 w2c = in.view->affineTM;
-    MapContext sc(in.t, w2c);
-    Point3 camPos = Inverse(w2c).GetTrans();
-    const float kPi = 3.14159265358979f;
-
-    int w, h;
-    if (screen)
-    {
-        w = in.width;
-        h = in.height;
-    }
-    else
-    {
-        // Enough resolution that one texel is about one screen pixel.
-        float spread = out.cam.ortho ? 0.0f : out.cam.pixelSpread;
-        w = spread > 0.0f ? (int)(2.0f * kPi / spread) : 2048;
-        w = w < 1024 ? 1024 : (w > 4096 ? 4096 : w);
-        h = w / 2;
-    }
-    sc.SetFilterSize(1.0f / w, 1e-3f);
-
-    // Evaluates one texel of the environment image.
-    struct EnvEval
-    {
-        static bool Texel(Texmap* env, MapContext& sc, const RtCamera& cam, const Point3& camPos,
-                          bool screen, int x, int y, int w, int h, float* p)
-        {
-            const float kPi = 3.14159265358979f;
-            float u = (x + 0.5f) / w, v = 1.0f - (y + 0.5f) / h;
-            RtVec3 d;
-            if (screen)
-            {
-                RtVec3 o;
-                rtCameraRay(cam, x + 0.5f, y + 0.5f, o, d);
-            }
-            else
-            {
-                float phi = (u - 0.5f) * 2.0f * kPi, lat = (v - 0.5f) * kPi;
-                d = rtV(cosf(lat) * cosf(phi), cosf(lat) * sinf(phi), sinf(lat));
-            }
-            Point3 dw(d.x, d.y, d.z);
-            sc.SetScreen(u, v, x, y);
-            sc.SetAllUVW(Point3(u, v, 0.0f));
-            sc.SetPoint(camPos + dw * 1000.0f, -dw, dw);
-            AColor c;
-            if (!SafeEvalColor(env, sc, c)) return false;
-            p[0] = c.r > 0.0f ? c.r : 0.0f;
-            p[1] = c.g > 0.0f ? c.g : 0.0f;
-            p[2] = c.b > 0.0f ? c.b : 0.0f;
-            return true;
-        }
-    };
-
-    // Stored as float RGB, so HDR environments keep their full range
-    // (needed for lighting the scene with them).
-    std::vector<float>& img = out.envTexels;
-    bool reused = false;
-    std::map<Texmap*, BakedEnv>::iterator it = gEnvCache.find(env);
-    if (it != gEnvCache.end() && it->second.w == w && it->second.h == h && it->second.screen == screen)
-    {
-        std::vector<int> xs, ys;
-        CheckPoints(w, h, xs, ys);
-        bool same = true;
-        for (size_t i = 0; i < xs.size() && same; i++)
-        {
-            float p[3];
-            const float* q = &it->second.img[((size_t)ys[i] * w + xs[i]) * 3];
-            same = EnvEval::Texel(env, sc, out.cam, camPos, screen, xs[i], ys[i], w, h, p);
-            for (int k = 0; k < 3 && same; k++)
-                same = fabsf(p[k] - q[k]) <= 1e-4f * (1.0f + fabsf(q[k]));
-        }
-        if (same)
-        {
-            img = it->second.img;
-            reused = true;
-        }
-    }
-
-    if (!reused)
-    {
-        // One thread: Max's map evaluation serialises internally, so more
-        // threads made this slower (24 s instead of 12 s for 4096 x 2048).
-        DWORD tb = GetTickCount();
-        img.assign((size_t)w * h * 3, 0.0f);
-        for (int y = 0; y < h; y++)
-            for (int x = 0; x < w; x++)
-                if (!EnvEval::Texel(env, sc, out.cam, camPos, screen, x, y, w, h, &img[((size_t)y * w + x) * 3]))
-                {
-                    stats.failedMaps++;
-                    img.clear();
-                    return;
-                }
-        GrLog(_T("  environment baked in %.2fs"), (GetTickCount() - tb) / 1000.0f);
-        if (gEnvCache.size() >= 4) gEnvCache.clear();
-        BakedEnv& b = gEnvCache[env];
-        b.w = w; b.h = h; b.screen = screen;
-        b.img = img;
-    }
-    out.envW = w;
-    out.envH = h;
-    out.envMode = screen ? RT_ENV_SCREEN : RT_ENV_LATLONG;
-    out.BuildSkyCdf();
-    stats.envMap = true;
-
-    float peak = 0.0f;
-    for (size_t i = 0; i < img.size(); i++) if (img[i] > peak) peak = img[i];
-    GrLog(_T("Environment %s: %s %d x %d, brightest value %.2f%s"), Describe(env).data(),
-          screen ? _T("screen") : _T("spherical"), w, h, peak, peak > 1.0f ? _T(" (HDR)") : _T(""));
-    if (reused)
-        GrLog(_T("  (reused cached environment)"));
-}
-
-// Temporary probe: Max's atmosphere (Fog, Volume Fog) sampled along known
-// camera-space segments and logged, to match its formulas on the GPU.
-// MAXScript (maxscrpt.lib): Fog's Exponential option has no C++ getter.
-extern __declspec(dllimport) BOOL ExecuteMAXScriptScript(MCHAR* s, BOOL quietErrors, FPValue* fpv);
-
-// One number from a MAXScript expression (ints and booleans included).
-static bool MxsNumber(const TCHAR* expr, float& out)
-{
-    FPValue v;
-    if (!ExecuteMAXScriptScript(const_cast<TCHAR*>(expr), TRUE, &v)) return false;
-    switch (v.type)
-    {
-    case TYPE_FLOAT: case TYPE_ANGLE: case TYPE_PCNT_FRAC: case TYPE_WORLD: case TYPE_COLOR_CHANNEL:
-        out = v.f; return true;
-    case TYPE_INT: case TYPE_INDEX: case TYPE_TIMEVALUE: case TYPE_RADIOBTN_INDEX:
-        out = (float)v.i; return true;
-    case TYPE_BOOL:
-        out = v.i ? 1.0f : 0.0f; return true;
-    case TYPE_DOUBLE:
-        out = (float)v.dbl; return true;
-    default:
-        return false;
-    }
-}
-
-// Gizmos of a Volume Fog or Fire Effect (SphereGizmo, BoxGizmo, CylGizmo):
-// the list may have empty slots. Returns how many gizmos it has.
-static int ReadGizmos(int index, TimeValue t, RtFog& f, int& gizmosSkipped)
-{
-    TCHAR cmd[512];
-    Atmospheric* atm = GetCOREInterface()->GetAtmospheric(index);
-    int ng = 0;
-    f.numGizmos = 0;
-    gizmosSkipped = 0;
-    for (int k = 0; atm && k < atm->NumGizmos(); k++)
-    {
-        INode* node = atm->GetGizmo(k);
-        if (!node) continue;
-        ng++;
-        Object* obj = node->GetObjectRef() ? node->GetObjectRef()->FindBaseObject() : NULL;
-        TSTR cn;
-        if (obj) obj->GetClassName(cn);
-        int shape = !obj ? -1 : (_tcsstr(cn.data(), _T("Sphere")) ? 0 : (_tcsstr(cn.data(), _T("Box")) ? 1 : (_tcsstr(cn.data(), _T("Cyl")) ? 2 : -1)));
-        if (shape < 0 || f.numGizmos >= RT_MAX_FOG_GIZMOS) { gizmosSkipped++; continue; }
-        TCHAR g[128];
-        _stprintf(g, _T("(getGizmo (getAtmospheric %d) %d)"), index + 1, k + 1);
-        float d[3] = { 0, 0, 0 };
-        bool ok = true;
-        const TCHAR* dims[3][3] = { { _T("radius"), NULL, NULL }, { _T("width"), _T("length"), _T("height") },
-                                    { _T("radius"), NULL, _T("height") } };
-        for (int c = 0; c < 3 && ok; c++)
-            if (dims[shape][c])
-            {
-                _stprintf(cmd, _T("%s.%s"), g, dims[shape][c]);
-                ok = MxsNumber(cmd, d[c]);
-            }
-        if (!ok) { gizmosSkipped++; continue; }
-        Matrix3 w2g = Inverse(node->GetObjTMAfterWSM(t));
-        RtFogGizmo& z = f.gizmos[f.numGizmos++];
-        z.shape = shape;
-        z.r0 = ToRt(w2g.GetRow(0)); z.r1 = ToRt(w2g.GetRow(1)); z.r2 = ToRt(w2g.GetRow(2)); z.t = ToRt(w2g.GetRow(3));
-        z.a = shape == 1 ? 0.5f * d[0] : d[0];
-        z.b = 0.5f * d[1];
-        z.c = d[2];
-    }
-    return ng;
-}
-
-// Volume Fog: no C++ interface, so its settings and gizmos are read with
-// MAXScript, one value at a time. Returns false if they could not be read.
-static bool ReadVolumeFog(int index, TimeValue t, RtFog& f, int& gizmosSkipped)
-{
-    TCHAR cmd[512];
-    const TCHAR* names[19] = { _T("Density"), _T("Step_Size"), _T("Max_Steps"), _T("Exponential"), _T("Fog_Background"),
-                               _T("Noise_Type"), _T("size"), _T("levels"), _T("phase"), _T("Uniformity"),
-                               _T("Low_Threshold"), _T("High_Threshold"), _T("invert"), _T("Wind_Direction"),
-                               _T("Wind_Strength"), _T("Soften_Gizmo_Edges"), _T("fog_color.r"), _T("fog_color.g"),
-                               _T("fog_color.b") };
-    float x[19];
-    for (int k = 0; k < 19; k++)
-    {
-        _stprintf(cmd, _T("(getAtmospheric %d).%s"), index + 1, names[k]);
-        if (!MxsNumber(cmd, x[k]))
-        {
-            GrLog(_T("  (could not read %s)"), names[k]);
-            return false;
-        }
-    }
-    f.type = RT_FOG_VOLUME;
-    f.density = x[0] / 1000.0f;
-    f.step = x[1] > 0.0f ? x[1] : 1.0f;
-    f.maxSteps = (int)x[2];
-    f.expo = x[3] != 0.0f;
-    f.fogBG = x[4] != 0.0f;
-    f.noiseType = (int)x[5];
-    f.size = x[6]; f.levels = x[7]; f.phase = x[8]; f.uniformity = x[9];
-    f.low = x[10]; f.high = x[11]; f.invert = x[12] != 0.0f;
-    // Wind: Max's directions front, back, left, right, top, bottom: where the
-    // wind comes from (measured: wind from the left moves the fog right by
-    // strength x phase units).
-    static const float wd[6][3] = { { 0, -1, 0 }, { 0, 1, 0 }, { -1, 0, 0 }, { 1, 0, 0 }, { 0, 0, 1 }, { 0, 0, -1 } };
-    int w = (int)x[13]; if (w < 0 || w > 5) w = 0;
-    f.wind = rtV(wd[w][0], wd[w][1], wd[w][2]) * (x[14] * f.phase);
-    f.soften = x[15];
-    f.color = rtV(x[16], x[17], x[18]) * (1.0f / 255.0f);
-    int ng = ReadGizmos(index, t, f, gizmosSkipped);
-    // Gizmos that could not be used: rather no fog than fog everywhere.
-    if (ng > 0 && f.numGizmos == 0) return false;
-    return true;
-}
-
-// IES Sky (no environment map): Max's own sky, measured with Scanline +
-// Light Tracer in a Daylight system (sun at 24, 47 and 75 degrees; walls
-// facing the four directions within 0.03 of Max's).
-// How much it lights a level surface, in render units per colour x
-// multiplier: the IESNA daylight formulas (klux) times 2.09, 2.09, 2.2:
-//   clear (cover 0)          0.8 + 15.5 sqrt(sin alt)
-//   partly cloudy (0.5)      0.3 + 45 sin alt
-//   overcast (1)             0.3 + 21 sin alt
-// Its shape by direction (CIE sky formula): clear sky (type 12) at cover 0,
-// a = -1.04, b = -0.83, c = 5, d = -1.5, e = 0 at 0.5 (fits Max's partly
-// cloudy sky within 0.002), overcast with a = 3.4 at 1. Max does not blend:
-// covers below 0.35 are clear, 0.35 to 0.75 partly cloudy, above overcast.
-// Nothing comes from below the horizon; with the sun below it the sky is
-// dark (Max: zero at night). Lights the scene only; the camera
-// still sees the background colour.
-static float CieSkyLum(const float* p, RtVec3 dir, RtVec3 sun)
-{
-    const float kPi = 3.14159265358979f;
-    float chi = acosf(rtMaxf(-1.0f, rtMinf(1.0f, rtDot(dir, sun))));
-    float phi = 1.0f + p[0] * expf(p[1] / rtMaxf(dir.z, 0.01f));
-    float f = 1.0f + p[2] * (expf(p[3] * chi) - expf(p[3] * kPi * 0.5f)) + p[4] * cosf(chi) * cosf(chi);
-    return rtMaxf(phi * f, 0.0f);
-}
-
-static void MakeCieSky(RtSceneData& out)
-{
-    const float kPi = 3.14159265358979f;
-    static const float clear[5] = { -1.0f, -0.32f, 10.0f, -3.0f, 0.45f };
-    // Partly cloudy and overcast: fitted to Max's Light Tracer (overcast is a
-    // little flatter than CIE type 1).
-    static const float partly[5] = { -1.04f, -0.83f, 5.0f, -1.5f, 0.0f };
-    static const float overcast[5] = { 3.4f, -0.7f, 0.0f, -1.0f, 0.0f };
-    float cv = s_skyCover < 0.0f ? 0.0f : (s_skyCover > 1.0f ? 1.0f : s_skyCover);
-    RtVec3 sun = s_haveSun ? rtNormalize(s_sunDir) : rtV(0.0f, 0.0f, 1.0f);
-    float alt = asinf(rtMaxf(-1.0f, rtMinf(1.0f, sun.z)));
-    float sa = sinf(rtMaxf(alt, 0.0f));
-    if (sun.z <= 0.0f)
-    {
-        // Sun below the horizon: Max's sky gives no light (night).
-        out.skyColor = rtV(0.0f, 0.0f, 0.0f);
-        out.hasSkylight = false;
-        GrLog(_T("  IES sky: sun below the horizon, the sky gives no light (as Max)"));
-        return;
-    }
-    // Max's three skies (no blending between them): level-surface light and shape.
-    int kind = cv < 0.35f ? 0 : (cv <= 0.75f ? 1 : 2);
-    float Eh = kind == 0 ? 2.09f * (0.8f + 15.5f * sqrtf(sa)) : kind == 1 ? 2.09f * (0.3f + 45.0f * sa) : 2.2f * (0.3f + 21.0f * sa);
-    const float* pa = kind == 0 ? clear : kind == 1 ? partly : overcast;
-    const int w = 256, h = 128;
-    std::vector<float> L1((size_t)w * h, 0.0f);
-    double E1 = 0.0;
-    for (int y = 0; y < h; y++)
-    {
-        float v = 1.0f - (y + 0.5f) / h;
-        float lat = (v - 0.5f) * kPi;
-        float dw = (2.0f * kPi / w) * (kPi / h) * cosf(lat);
-        for (int x = 0; x < w; x++)
-        {
-            RtVec3 dir = rtLatLongToDir((x + 0.5f) / w, v);
-            if (dir.z <= 0.0f) continue;
-            size_t p = (size_t)y * w + x;
-            L1[p] = CieSkyLum(pa, dir, sun);
-            E1 += L1[p] * dir.z * dw;
-        }
-    }
-    if (E1 <= 0.0) return;
-    float s1 = (float)(Eh / E1);
-    out.envTexels.assign((size_t)w * h * 3, 0.0f);
-    for (size_t p = 0; p < L1.size(); p++)
-    {
-        float l = L1[p] * s1;
-        out.envTexels[p * 3 + 0] = s_skyBase.x * l;
-        out.envTexels[p * 3 + 1] = s_skyBase.y * l;
-        out.envTexels[p * 3 + 2] = s_skyBase.z * l;
-    }
-    out.envW = w; out.envH = h;
-    out.envMode = RT_ENV_SKYLIGHT;
-    out.BuildSkyCdf();
-    GrLog(_T("  IES sky: cover %.2f, sun %.0f degrees up%s, lights a level surface with %.1f x colour x multiplier"), cv,
-          alt * 57.2958f, s_haveSun ? _T("") : _T(" (no IES Sun: assumed overhead)"), Eh);
-}
-
-// mr Sun colours and the mr sky image (see MrSkyRgb). The camera sees the sky
-// when the environment map is mr Physical Sky; an mr Sky light alone only
-// lights the scene.
-float gMrPhysBoost = 1.0f;
-
-// Colour correction of the mr Sky, measured against mental ray (final
-// gather) on a grey box lit by the mr Sky alone (tests\probes\mrfg_view.ms,
-// 8 Dec 2026): GPU / mental ray per channel by sun height (35, 47, 59, 75
-// degrees: 8, 9, 10, 12 h in that scene) and haze (0, 2, 5, 7, 8.5, 12, 15). The correction
-// brings each to the value at noon and haze 0 (1.030 1.011 1.033: that small
-// difference is left). Without it the sky was up to 15% too blue at haze
-// 5-7, up to 12% too red at a low sun, and 8% too blue at haze 0 at 35 degrees.
-static RtVec3 MrSkyFix(float haze, float alt)
-{
-    static const float hz[] = { 0.0f, 2.0f, 5.0f, 7.0f, 8.5f, 12.0f, 15.0f };
-    static const float al[] = { 35.0f, 47.0f, 59.0f, 75.0f };
-    static const float r[4][7][3] = {
-        { { 1.036f, 1.025f, 1.082f }, { 1.057f, 1.035f, 1.096f }, { 1.099f, 1.044f, 1.069f }, { 1.119f, 1.044f, 1.046f },
-          { 1.120f, 1.034f, 1.021f }, { 1.087f, 1.011f, 0.989f }, { 1.047f, 1.015f, 0.964f } },
-        { { 1.024f, 1.013f, 1.069f }, { 1.034f, 1.028f, 1.101f }, { 1.071f, 1.050f, 1.108f }, { 1.092f, 1.049f, 1.069f },
-          { 1.103f, 1.043f, 1.040f }, { 1.087f, 1.013f, 0.996f }, { 1.061f, 1.001f, 0.967f } },
-        { { 1.018f, 1.012f, 1.045f }, { 1.023f, 1.023f, 1.103f }, { 1.048f, 1.055f, 1.144f }, { 1.076f, 1.077f, 1.131f },
-          { 1.085f, 1.070f, 1.083f }, { 1.080f, 1.028f, 0.999f }, { 1.067f, 1.001f, 0.965f } },
-        { { 1.030f, 1.011f, 1.033f }, { 1.020f, 1.022f, 1.106f }, { 1.022f, 1.048f, 1.145f }, { 1.037f, 1.077f, 1.145f },
-          { 1.042f, 1.082f, 1.110f }, { 1.038f, 1.044f, 0.992f }, { 1.043f, 1.012f, 0.950f } } };
-    const int nh = 7, na = 4;
-    haze = rtMaxf(hz[0], rtMinf(haze, hz[nh - 1]));
-    alt = rtMaxf(al[0], rtMinf(alt, al[na - 1]));
-    int i = 0, j = 0;
-    while (i < nh - 2 && haze > hz[i + 1]) i++;
-    while (j < na - 2 && alt > al[j + 1]) j++;
-    float fh = (haze - hz[i]) / (hz[i + 1] - hz[i]), fa = (alt - al[j]) / (al[j + 1] - al[j]);
-    float c[3];
-    for (int k = 0; k < 3; k++)
-    {
-        float a0 = r[j][i][k] + (r[j][i + 1][k] - r[j][i][k]) * fh;
-        float a1 = r[j + 1][i][k] + (r[j + 1][i + 1][k] - r[j + 1][i][k]) * fh;
-        c[k] = r[3][0][k] / (a0 + (a1 - a0) * fa);
-    }
-    return rtV(c[0], c[1], c[2]);
-}
-
-static void MakeMrSky(RtSceneData& out)
-{
-    const float kPi = 3.14159265358979f;
-    RtVec3 sun = s_mrSunFound ? s_mrSunDir : rtV(0.0f, 0.0f, 1.0f);
-    float alt = asinf(rtMaxf(-1.0f, rtMinf(1.0f, sun.z))) * 57.2958f;
-    for (size_t i = 0; i < s_mrSuns.size(); i++)
-    {
-        const MrSunPending& p = s_mrSuns[i];
-        float haze = p.haze, red = p.red, sat = p.sat;
-        if (p.inherit && (s_mrSky || s_mrEnv))
-        {
-            const MrSkySettings& s = s_mrSky ? s_mrSkyS : s_mrEnvS;
-            haze = s.haze; red = s.red; sat = s.sat;
-        }
-        RtVec3 E = MrTint(MrSunRgb(alt, 2.0f + haze), red, sat) * p.mult;
-        out.lights[p.light].color = E * (gMrPhysBoost / kPi);   // a direct light of colour C gives albedo x C x cos
-        GrLog(_T("mr Sun: %.0f degrees up, haze %.1f: light on a surface facing it %.1f %.1f %.1f x multiplier %.2f"),
-              alt, haze, E.x / rtMaxf(p.mult, 1e-6f), E.y / rtMaxf(p.mult, 1e-6f), E.z / rtMaxf(p.mult, 1e-6f), p.mult);
-    }
-    if (!s_mrSky && !s_mrEnv) return;
-    if (out.envMode != RT_ENV_NONE)
-    {
-        if (s_mrSky)
-            GrLog(_T("  mr Sky: the environment map lights the scene instead (mental ray: the mr Sky light; use mr Physical Sky as the environment)"));
-        return;
-    }
-    const MrSkySettings& s = s_mrEnv ? s_mrEnvS : s_mrSkyS;
-    const int w = 256, h = 128;
-    out.envTexels.assign((size_t)w * h * 3, 0.0f);
-    if (sun.z > 0.0f)
-    {
-        float T = 2.0f + s.haze;
-        const RtVec3 hazeFix = MrSkyFix(s.haze, alt);
-        // Above the horizon, and the light it gives a level surface.
-        RtVec3 Esky = rtV(0.0f, 0.0f, 0.0f);
-        for (int y = 0; y < h; y++)
-        {
-            float v = 1.0f - (y + 0.5f) / h;
-            float lat = (v - 0.5f) * kPi;
-            float dw = (2.0f * kPi / w) * (kPi / h) * cosf(lat);
-            for (int x = 0; x < w; x++)
-            {
-                RtVec3 d = rtLatLongToDir((x + 0.5f) / w, v);
-                if (d.z <= 0.0f) continue;
-                RtVec3 c = MrTint(MrSkyRgb(T, sun, d), s.red, s.sat) * hazeFix * s.mult;
-                float* o = &out.envTexels[((size_t)y * w + x) * 3];
-                o[0] = c.x; o[1] = c.y; o[2] = c.z;
-                Esky = Esky + c * (d.z * dw);
-            }
-        }
-        // Below: the ground, lit by the sky and the sun.
-        RtVec3 Esun = MrTint(MrSunRgb(alt, T), s.red, s.sat) * sun.z;
-        RtVec3 gr = rtV(s.ground.x * (Esky.x + Esun.x), s.ground.y * (Esky.y + Esun.y), s.ground.z * (Esky.z + Esun.z)) * (1.0f / kPi);
-        for (int y = 0; y < h; y++)
-        {
-            float v = 1.0f - (y + 0.5f) / h;
-            for (int x = 0; x < w; x++)
-            {
-                RtVec3 d = rtLatLongToDir((x + 0.5f) / w, v);
-                if (d.z > 0.0f) continue;
-                float* o = &out.envTexels[((size_t)y * w + x) * 3];
-                o[0] = gr.x; o[1] = gr.y; o[2] = gr.z;
-            }
-        }
-        GrLog(_T("  mr sky: sun %.0f degrees up, haze %.1f, multiplier %.2f: lights a level surface with %.1f %.1f %.1f; ground %.2f %.2f %.2f"),
-              alt, s.haze, s.mult, Esky.x, Esky.y, Esky.z, gr.x, gr.y, gr.z);
-    }
-    else
-        GrLog(_T("  mr sky: sun below the horizon - the sky is dark (mental ray: about 0.1%% of daylight)"));
-    for (size_t i = 0; i < out.envTexels.size(); i++) out.envTexels[i] *= gMrPhysBoost;
-    out.envW = w; out.envH = h;
-    out.envMode = s_mrEnv ? RT_ENV_LATLONG : RT_ENV_SKYLIGHT;
-    out.BuildSkyCdf();
-    if (s_mrEnv && s_mrSunFound && sun.z > -0.01f && !s_mrSuns.empty())
-    {
-        // The sun disc: the mr Sun's light spread over the real sun's size
-        // (0.2665 degrees radius), drawn Disk Scale times larger, x Disk
-        // Intensity, as mr Physical Sky's Sun Disk Appearance.
-        const float r0 = 0.2665f * kPi / 180.0f;
-        float scale = PbFloat(s_mrEnvMap, _T("sun_disk_scale"), 0, 4.0f);
-        float inten = PbFloat(s_mrEnvMap, _T("sun_disk_intensity"), 0, 1.0f);
-        float omega = 2.0f * kPi * (1.0f - cosf(r0));
-        RtVec3 E = out.lights[s_mrSuns[0].light].color * kPi;      // light colour C -> irradiance C x pi
-        out.sunDisc = E * (inten / omega);
-        // Its full brightness (thousands of times the sky's) turns every
-        // pixel it touches at all white, so its edge comes out as blocky
-        // as the pixels. Capped at 16 x the brightest sky it still burns
-        // out, but a partly covered pixel gets a partial value: a round edge.
-        float skyMax = 0.0f;
-        for (size_t i = 0; i < out.envTexels.size(); i++) skyMax = rtMaxf(skyMax, out.envTexels[i]);
-        float discMax = rtMaxf(out.sunDisc.x, rtMaxf(out.sunDisc.y, out.sunDisc.z));
-        if (skyMax > 0.0f && discMax > 16.0f * skyMax) out.sunDisc = out.sunDisc * (16.0f * skyMax / discMax);
-        out.sunDiscDir = sun;
-        out.sunDiscCos = cosf(r0 * rtMaxf(scale, 0.1f));
-        GrLog(_T("  mr Physical Sky: the camera sees the sky and the sun disc (scale %.1f, intensity %.2f)"), scale, inten);
-    }
-    else if (s_mrEnv)
-        GrLog(_T("  mr Physical Sky: the camera sees the sky"));
-    if (!s_mrSunFound)
-        GrLog(_T("  mr sky: no mr Sun in the scene - sun assumed overhead"));
-}
-
-// Bakes one of Fog's maps for the GPU: screen-mapped maps per pixel of the
-// frame (at most 1024 wide), others as a lat-long image by direction (as
-// the environment). Returns the texture index, or -1.
-static int BakeFogMap(const ExportInput& in, RtSceneData& out, Texmap* tex, int& screen)
-{
-    if (!tex) return -1;
-    PrepareTexmap(tex, in.t);
-    UVGen* g = tex->GetTheUVGen();
-    screen = (g && g->IsStdUVGen() && static_cast<StdUVGen*>(g)->GetCoordMapping(0) == UVMAP_SCREEN_ENV) ? 1 : 0;
-    int w, h;
-    if (screen)
-    {
-        float k = in.width > 1024 ? 1024.0f / in.width : 1.0f;
-        w = (int)(in.width * k + 0.5f); h = (int)(in.height * k + 0.5f);
-        if (w < 1) w = 1;
-        if (h < 1) h = 1;
-    }
-    else { w = 1024; h = 512; }
-    Matrix3 w2c = in.view->affineTM;
-    MapContext sc(in.t, w2c);
-    sc.SetFilterSize(1.0f / w, 1e-3f);
-    Point3 camPos = Inverse(w2c).GetTrans();
-    RtCamera cam;
-    memset(&cam, 0, sizeof(cam));
-    MakeCamera(*in.view, w, h, in.pixelAspect, cam);
-    const float kPi = 3.14159265358979f;
-    std::vector<unsigned int> img((size_t)w * h);
-    for (int y = 0; y < h; y++)
-        for (int x = 0; x < w; x++)
-        {
-            float u = (x + 0.5f) / w, v = 1.0f - (y + 0.5f) / h;
-            RtVec3 d;
-            if (screen) { RtVec3 o; rtCameraRay(cam, x + 0.5f, y + 0.5f, o, d); }
-            else
-            {
-                float phi = (u - 0.5f) * 2.0f * kPi, lat = (v - 0.5f) * kPi;
-                d = rtV(cosf(lat) * cosf(phi), cosf(lat) * sinf(phi), sinf(lat));
-            }
-            Point3 dw(d.x, d.y, d.z);
-            sc.SetScreen(u, v, x, y);
-            sc.SetAllUVW(Point3(u, v, 0.0f));
-            sc.SetPoint(camPos + dw * 1000.0f, -dw, dw);
-            AColor c(0.0f, 0.0f, 0.0f, 1.0f);
-            if (!SafeEvalColor(tex, sc, c)) return -1;
-            img[(size_t)y * w + x] = PackColor(c);
-        }
-    return out.AddTexture(&img[0], w, h, 0);
-}
-
-// Max's Fog atmospheric effects (Standard and Layered) for the GPU. Other
-// atmospherics, and Fog's maps and horizon noise, are logged and skipped.
-static bool ReadVolumeLight(int index, RtFog& f, std::vector<INode*>& nodes)
-{
-    TCHAR cmd[256];
-    const TCHAR* names[17] = { _T("Density"), _T("Max_Light"), _T("Min_Light"), _T("Exponential"), _T("Atten__Start"),
-                               _T("Atten__End"), _T("Noise_On"), _T("Noise_Amount"), _T("Noise_Type"), _T("size"),
-                               _T("levels"), _T("Uniformity"), _T("Low_Threshold"), _T("High_Threshold"), _T("invert"),
-                               _T("Wind_Direction"), _T("Wind_Strength") };
-    float x[17];
-    for (int k = 0; k < 17; k++)
-    {
-        _stprintf(cmd, _T("(getAtmospheric %d).%s"), index + 1, names[k]);
-        if (!MxsNumber(cmd, x[k])) return false;
-    }
-    float ph = 0.0f, c[3] = { 1, 1, 1 }, useAttCol = 0.0f;
-    _stprintf(cmd, _T("(getAtmospheric %d).phase"), index + 1); MxsNumber(cmd, ph);
-    const TCHAR* ch[3] = { _T("r"), _T("g"), _T("b") };
-    for (int k = 0; k < 3; k++)
-    {
-        _stprintf(cmd, _T("(getAtmospheric %d).fog_color.%s"), index + 1, ch[k]);
-        if (MxsNumber(cmd, c[k])) c[k] /= 255.0f;
-    }
-    _stprintf(cmd, _T("(getAtmospheric %d).Use_Attenuation_Color"), index + 1); MxsNumber(cmd, useAttCol);
-    f.type = RT_FOG_VLIGHT;
-    f.density = x[0];
-    f.maxLight = x[1] / 100.0f; f.minLight = x[2] / 100.0f;
-    f.expo = x[3] != 0.0f;
-    f.attenStart = x[4] / 100.0f; f.attenEnd = x[5] / 100.0f;
-    f.noiseOn = x[6] != 0.0f; f.noiseAmount = x[7];
-    f.noiseType = (int)x[8]; f.size = x[9]; f.levels = x[10]; f.uniformity = x[11];
-    f.low = x[12]; f.high = x[13]; f.invert = x[14] != 0.0f; f.phase = ph;
-    static const float wd[6][3] = { { 0, -1, 0 }, { 0, 1, 0 }, { -1, 0, 0 }, { 1, 0, 0 }, { 0, 0, 1 }, { 0, 0, -1 } };
-    int w = (int)x[15]; if (w < 0 || w > 5) w = 0;
-    f.wind = rtV(wd[w][0], wd[w][1], wd[w][2]) * (x[16] * ph);
-    f.color = rtV(c[0], c[1], c[2]);
-    if (useAttCol != 0.0f) GrLog(_T("  Volume Light: Attenuation Color is not supported - ignored"));
-    Atmospheric* atm = GetCOREInterface()->GetAtmospheric(index);
-    for (int k = 0; atm && k < atm->NumGizmos(); k++)
-        if (INode* n = atm->GetGizmo(k)) nodes.push_back(n);
-    return true;
-}
-
-// Fire Effect: settings with MAXScript, gizmos as Volume Fog's.
-static bool ReadFire(int index, TimeValue t, RtFog& f, int& skipped)
-{
-    TCHAR cmd[256];
-    const TCHAR* names[11] = { _T("Flame_Type"), _T("Stretch"), _T("Regularity"), _T("Flame_Size"), _T("Flame_Detail"),
-                               _T("Density"), _T("phase"), _T("Drift"), _T("Explosion"), _T("Smoke"), _T("Fury") };
-    float x[11];
-    for (int k = 0; k < 11; k++)
-    {
-        _stprintf(cmd, _T("(getAtmospheric %d).%s"), index + 1, names[k]);
-        if (!MxsNumber(cmd, x[k])) return false;
-    }
-    RtVec3* cols[3] = { &f.color, &f.outerCol, &f.smokeCol };
-    const TCHAR* cn[3] = { _T("Inner_Color"), _T("Outer_Color"), _T("Smoke_Color") };
-    const TCHAR* ch[3] = { _T("r"), _T("g"), _T("b") };
-    for (int c = 0; c < 3; c++)
-    {
-        float v[3] = { 0, 0, 0 };
-        for (int k = 0; k < 3; k++)
-        {
-            _stprintf(cmd, _T("(getAtmospheric %d).%s.%s"), index + 1, cn[c], ch[k]);
-            if (!MxsNumber(cmd, v[k])) return false;
-        }
-        *cols[c] = rtV(v[0], v[1], v[2]) * (1.0f / 255.0f);
-    }
-    f.type = RT_FOG_FIRE;
-    f.flameType = (int)x[0];
-    f.stretch = x[1] > 0.01f ? x[1] : 0.01f;
-    f.uniformity = x[2];                 // Regularity
-    f.size = x[3] > 0.01f ? x[3] : 0.01f;
-    f.levels = x[4];
-    f.density = x[5];
-    f.phase = x[6];
-    f.drift = x[7];
-    f.explosion = x[8] != 0.0f;
-    f.smokeOn = x[9] != 0.0f;
-    int ng = ReadGizmos(index, t, f, skipped);
-    return ng > 0 && f.numGizmos > 0;
-}
-
-static void ExportFog(const ExportInput& in, RtSceneData& out)
-{
-    s_lightNodes.clear();
-    s_vlPending.clear();
-    s_iesSky = s_haveSun = false;
-    s_mrSky = s_mrEnv = s_mrSunFound = false;
-    s_mrEnvMap = NULL;
-    s_mrSuns.clear();
-    Interface* ip = GetCOREInterface();
-    for (int i = 0; i < ip->NumAtmospheric(); i++)
-    {
-        Atmospheric* a = ip->GetAtmospheric(i);
-        if (!a || !a->Active(in.t)) continue;
-        TSTR cls;
-        a->GetClassName(cls);
-        bool isVolume = _tcscmp(cls.data(), _T("Volume Fog")) == 0;
-        bool isVLight = _tcscmp(cls.data(), _T("Volume Light")) == 0;
-        bool isFire = _tcscmp(cls.data(), _T("Fire Effect")) == 0;
-        if (a->ClassID() != Class_ID(FOG_CLASS_ID, 0) && !isVolume && !isVLight && !isFire)
-        {
-            GrLog(_T("Atmosphere %s: not supported - skipped"), a->GetName().data());
-            continue;
-        }
-        if (out.fogs.size() >= RT_MAX_FOGS)
-        {
-            GrLog(_T("Fog %s: more than %d fog effects - skipped"), a->GetName().data(), RT_MAX_FOGS);
-            continue;
-        }
-        if (isFire)
-        {
-            RtFog f;
-            memset(&f, 0, sizeof(f));
-            f.colorTex = f.opacTex = -1;
-            int skipped = 0;
-            if (!ReadFire(i, in.t, f, skipped))
-            {
-                GrLog(_T("Fire Effect %s: no usable gizmo or settings could not be read - skipped"), a->GetName().data());
-                continue;
-            }
-            out.fogs.push_back(f);
-            GrLog(_T("Fire Effect %s: %s, density %.1f, regularity %.2f, flame size %.1f%s (Max's look, own flame pattern)"),
-                  a->GetName().data(), f.flameType ? _T("fireball") : _T("tendril"), f.density, f.uniformity, f.size,
-                  f.explosion ? _T(", explosion") : _T(""));
-            if (skipped)
-                GrLog(_T("  %d gizmo(s) not used (at most %d spheres, boxes or cylinders)"), skipped, RT_MAX_FOG_GIZMOS);
-            continue;
-        }
-        if (isVLight)
-        {
-            RtFog f;
-            memset(&f, 0, sizeof(f));
-            f.colorTex = f.opacTex = -1;
-            VlPending p;
-            if (!ReadVolumeLight(i, f, p.nodes))
-            {
-                GrLog(_T("Volume Light %s: settings could not be read - skipped"), a->GetName().data());
-                continue;
-            }
-            p.fog = (int)out.fogs.size();
-            s_vlPending.push_back(p);
-            out.fogs.push_back(f);
-            GrLog(_T("Volume Light %s: density %.2f, max light %.0f%%, min light %.0f%%%s%s"), a->GetName().data(),
-                  f.density, f.maxLight * 100.0f, f.minLight * 100.0f, f.expo ? _T(", exponential") : _T(""),
-                  f.noiseOn ? _T(", noise") : _T(""));
-            continue;
-        }
-        if (isVolume)
-        {
-            RtFog f;
-            memset(&f, 0, sizeof(f));
-            f.colorTex = f.opacTex = -1;
-            int skipped = 0;
-            if (!ReadVolumeFog(i, in.t, f, skipped))
-            {
-                GrLog(_T("Volume Fog %s: settings or gizmos could not be read - skipped"), a->GetName().data());
-                continue;
-            }
-            out.fogs.push_back(f);
-            GrLog(_T("Volume Fog %s: density %.2f, step %.1f x %d%s, noise %s size %.1f, uniformity %.2f, %s"),
-                  a->GetName().data(), f.density * 1000.0f, f.step, f.maxSteps, f.expo ? _T(" exponential") : _T(""),
-                  f.noiseType == 0 ? _T("regular") : (f.noiseType == 1 ? _T("fractal") : _T("turbulence")),
-                  f.size, f.uniformity, f.numGizmos ? _T("inside its gizmos") : _T("fills the scene"));
-            if (skipped)
-                GrLog(_T("  %d gizmo(s) not used (at most %d spheres, boxes or cylinders)"), skipped, RT_MAX_FOG_GIZMOS);
-            continue;
-        }
-        if (out.fogs.size() >= RT_MAX_FOGS)
-        {
-            GrLog(_T("Fog %s: more than %d Fog effects - skipped"), a->GetName().data(), RT_MAX_FOGS);
-            continue;
-        }
-        StdFog* sf = static_cast<StdFog*>(a);
-        RtFog f;
-        memset(&f, 0, sizeof(f));
-        f.colorTex = f.opacTex = -1;
-        f.color   = ToRt(sf->GetColor(in.t));
-        f.fogBG   = sf->GetFogBackground() != 0;
-        f.type    = sf->GetType() == 1 ? RT_FOG_LAYERED : RT_FOG_STANDARD;
-        TCHAR cmd[64];
-        _stprintf(cmd, _T("(getAtmospheric %d).exponential"), i + 1);
-        FPValue v;
-        if (ExecuteMAXScriptScript(cmd, TRUE, &v) && v.type == TYPE_INT) f.expo = v.i != 0;
-        f.nearAmt = sf->GetNear(in.t);
-        f.farAmt  = sf->GetFar(in.t);
-        f.nearR   = in.view->nearRange;
-        f.farR    = in.view->farRange;
-        f.top     = sf->GetTop(in.t);
-        f.bottom  = sf->GetBottom(in.t);
-        if (f.top < f.bottom) { float x = f.top; f.top = f.bottom; f.bottom = x; }
-        f.density = sf->GetDensity(in.t) / 100.0f;
-        f.falloff = sf->GetFalloffType();
-        if (f.type == RT_FOG_STANDARD)
-            GrLog(_T("Fog %s: standard, %.0f%% at %.1f to %.0f%% at %.1f%s%s"), a->GetName().data(),
-                  f.nearAmt * 100.0f, f.nearR, f.farAmt * 100.0f, f.farR,
-                  f.expo ? _T(", exponential") : _T(""), f.fogBG ? _T("") : _T(", background not fogged"));
-        else
-            GrLog(_T("Fog %s: layered, %.1f to %.1f, density %.0f, falloff %s%s"), a->GetName().data(),
-                  f.bottom, f.top, f.density * 100.0f,
-                  f.falloff == 0 ? _T("top") : (f.falloff == 1 ? _T("bottom") : _T("none")),
-                  f.fogBG ? _T("") : _T(", background not fogged"));
-        // Environment Color / Opacity Maps (baked; both share one mapping).
-        int scr = 0;
-        if (sf->GetUseMap() && sf->GetColorMap())
-        {
-            f.colorTex = BakeFogMap(in, out, sf->GetColorMap(), scr);
-            f.mapScreen = scr;
-            GrLog(_T("  colour map %s%s"), sf->GetColorMap()->GetName().data(),
-                  f.colorTex < 0 ? _T(": could not be evaluated - plain colour used") : (scr ? _T(" (screen)") : _T("")));
-        }
-        if (sf->GetUseOpac() && sf->GetOpacMap())
-        {
-            f.opacTex = BakeFogMap(in, out, sf->GetOpacMap(), scr);
-            if (f.colorTex < 0) f.mapScreen = scr;
-            else if (scr != f.mapScreen) GrLog(_T("  the opacity map uses the colour map's mapping"));
-            GrLog(_T("  opacity map %s%s"), sf->GetOpacMap()->GetName().data(),
-                  f.opacTex < 0 ? _T(": could not be evaluated - not used") : (scr ? _T(" (screen)") : _T("")));
-        }
-        f.mapW = (float)in.width; f.mapH = (float)in.height;
-        if (f.type == RT_FOG_LAYERED && sf->GetUseNoise())
-        {
-            f.hnoise = 1;
-            f.hnSize = sf->GetNoiseScale(in.t);
-            f.hnAngle = sf->GetNoiseAngle(in.t);        // radians
-            f.hnPhase = sf->GetNoisePhase(in.t);
-            GrLog(_T("  horizon noise: size %.1f, angle %.1f degrees, phase %.1f (Max's shape, own noise pattern)"),
-                  f.hnSize, f.hnAngle * 180.0f / 3.14159265f, f.hnPhase);
-        }
-        out.fogs.push_back(f);
-    }
-}
-
 bool gGeomCacheOn = false, gGeomDirtyAll = true;
 std::set<INode*> gGeomDirty;
 std::map<INode*, GeomCacheEntry> gGeomCache;
@@ -3843,6 +4002,13 @@ void ExportScene(const ExportInput& in, RtSceneData& out, ExportStats& stats)
         w.Count(in.root);
         w.Visit(in.root);
     }
+    w.LightLists();
+    if (in.fireLight > 0.0f)
+    {
+        int n = out.AddFireLights(in.fireLight, in.lightMixer);
+        if (n > 0) GrLog(_T("Fire: lights the scene through %d light(s), brightness x%.2f"), n, in.fireLight);
+    }
+    out.lightGroups = (int)out.groupNames.size();
     if (stats.instances > 0)
         GrLog(_T("Instancing: %d instances of %d shared meshes"), stats.instances, stats.meshes);
     if (gGeomCacheOn)
@@ -3855,7 +4021,8 @@ void ExportScene(const ExportInput& in, RtSceneData& out, ExportStats& stats)
         GrLog(_T("Motion blur: shutter %.2f frames, %d moving objects"), in.shutter, stats.moving);
 
     // No scene lights: use Max's default lights, as the scanline does.
-    if (out.lights.empty() && !out.hasSkylight && in.defLights && in.numDefLights > 0)
+    // (A scene whose lights are all off or ambient only stays dark, as there.)
+    if (w.lightObjects == 0 && out.lights.empty() && !out.hasSkylight && in.defLights && in.numDefLights > 0)
     {
         for (int i = 0; i < in.numDefLights; i++)
         {
@@ -3927,6 +4094,8 @@ void ExportScene(const ExportInput& in, RtSceneData& out, ExportStats& stats)
             c.diffuse = rtV(0.7f, 0.7f, 0.7f);
             c.opacity = m.opacity;
             c.opacityMap = m.opacityMap;
+            c.flags = m.flags & (RT_MF_ONESIDED | RT_MF_WIRE | RT_MF_WIREUNITS | RT_MF_VARY);
+            c.wireSize = m.wireSize;
             out.materials[i] = c;
         }
         GrLog(_T("Clay render: %d materials replaced by matt grey (opacity cut-outs kept)"), (int)out.materials.size());

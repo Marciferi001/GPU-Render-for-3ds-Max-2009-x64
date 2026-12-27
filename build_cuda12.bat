@@ -6,6 +6,9 @@ rem  Output: build\gpurender_cuda12.dll, log in build_cuda12.log
 rem ===================================================================
 setlocal
 pushd "%~dp0"
+rem Own temporary folder, so that the CUDA builds can run at the same time.
+set "TMP=%TEMP%\gr_cuda12" & set "TEMP=%TEMP%\gr_cuda12"
+if not exist "%TEMP%" mkdir "%TEMP%"
 set "LOG=%CD%\build_cuda12.log"
 > "%LOG%" echo === GPU Render CUDA 12 build  %DATE% %TIME%  on %COMPUTERNAME% ===
 
@@ -46,10 +49,10 @@ set "PATH=%CUDA_PATH_V12_9%\bin;%PATH%"
 nvcc --version >> "%LOG%" 2>&1
 
 if not exist build mkdir build
-echo [3/4] Compiling (several minutes; one GPU architecture after another)...
+echo [3/4] Compiling (several minutes; four GPU architectures at a time)...
 
 rem Native code for Maxwell (sm_50) to Blackwell (100, 120); compute_120 PTX for newer. Needs Windows 10/11 and a driver for CUDA 12.9.
-call :step nvcc -O3 -m64 --shared -o build\gpurender_cuda12.dll cuda\gpukernel.cu -I. -gencode arch=compute_50,code=sm_50 -gencode arch=compute_52,code=sm_52 -gencode arch=compute_60,code=sm_60 -gencode arch=compute_61,code=sm_61 -gencode arch=compute_70,code=sm_70 -gencode arch=compute_75,code=sm_75 -gencode arch=compute_80,code=sm_80 -gencode arch=compute_86,code=sm_86 -gencode arch=compute_89,code=sm_89 -gencode arch=compute_90,code=sm_90 -gencode arch=compute_100,code=sm_100 -gencode arch=compute_120,code=sm_120 -gencode arch=compute_120,code=compute_120 -Wno-deprecated-gpu-targets -cudart static -use_fast_math -Xcompiler "/MT /O2 /EHsc" -Xptxas -v || goto fail
+call :step nvcc --threads 4 -O3 -m64 --shared -o build\gpurender_cuda12.dll cuda\gpukernel.cu -I. -gencode arch=compute_50,code=sm_50 -gencode arch=compute_52,code=sm_52 -gencode arch=compute_60,code=sm_60 -gencode arch=compute_61,code=sm_61 -gencode arch=compute_70,code=sm_70 -gencode arch=compute_75,code=sm_75 -gencode arch=compute_80,code=sm_80 -gencode arch=compute_86,code=sm_86 -gencode arch=compute_89,code=sm_89 -gencode arch=compute_90,code=sm_90 -gencode arch=compute_100,code=sm_100 -gencode arch=compute_120,code=sm_120 -gencode arch=compute_120,code=compute_120 -Wno-deprecated-gpu-targets -cudart static -use_fast_math -Xcompiler "/MT /O2 /EHsc" -Xptxas -v || goto fail
 
 >> "%LOG%" echo.
 echo [4/4] Done.

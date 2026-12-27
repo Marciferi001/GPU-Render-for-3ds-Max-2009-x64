@@ -7,6 +7,9 @@ rem  Output: build\gpurender_cuda8.dll, log in build_cuda.log
 rem ===================================================================
 setlocal
 pushd "%~dp0"
+rem Own temporary folder, so that the CUDA builds can run at the same time.
+set "TMP=%TEMP%\gr_cuda8" & set "TEMP=%TEMP%\gr_cuda8"
+if not exist "%TEMP%" mkdir "%TEMP%"
 set "LOG=%CD%\build_cuda.log"
 > "%LOG%" echo === GPU Render CUDA build  %DATE% %TIME%  on %COMPUTERNAME% ===
 

@@ -403,7 +403,7 @@ static bool ElementHit(const RtScene& sc, RtVec3 o, RtVec3 d, float& t, int& tag
             continue;
         }
         t = travelled + h.t;
-        tag = h.inst >= 0 ? sc.instances[h.inst].tag : sc.shade[h.tri].tag;
+        tag = h.inst >= 0 ? sc.instances[h.inst].tag : RT_TAG(sc.shade[h.tri].tag);
         mtl = tr.material;
         RtVec3 base = rtDiffuseColor(sc, m, sf);
         if (m.model == RT_MODEL_PBR)
@@ -518,7 +518,7 @@ int TemporalFilter(float* rgba, const DenoiseGuide& g, const RtCamera& cam, Temp
     const size_t n = (size_t)w * h;
     const float kHistory = 0.6f;       // weight of the previous frames (more lags, gains little)
     int reused = 0, outside = 0, badDepth = 0, badNormal = 0;
-    if (hist.w == w && hist.h == h && hist.cam.ortho == cam.ortho)
+    if (hist.w == w && hist.h == h && hist.cam.ortho == cam.ortho && !cam.pano && !hist.cam.pano)
     {
         RtVec3 p0, p1, p2, pt;
         CamMid(hist.cam, p0, p1, p2, pt);
@@ -816,8 +816,9 @@ void PostEffects(float* rgba, int w, int h, const PostFxSettings& s)
     if (s.distortion != 0.0f || s.chromatic != 0.0f)
     {
         std::vector<float> src(rgba, rgba + n * 4);
-        const float cx = 0.5f * (w - 1), cy = 0.5f * (h - 1);
-        const float rn = 1.0f / (0.25f * ((float)w * w + (float)h * h));      // r^2 = 1 at the corners
+        const float fw = s.fullW / s.inv, fh = s.fullH / s.inv;                // the full picture at this scale
+        const float cx = 0.5f * (fw - 1) - s.x0 / s.inv, cy = 0.5f * (fh - 1) - s.y0 / s.inv;
+        const float rn = 1.0f / (0.25f * (fw * fw + fh * fh));                 // r^2 = 1 at its corners
         for (int y = 0; y < h; y++)
             for (int x = 0; x < w; x++)
             {
@@ -843,7 +844,7 @@ void PostEffects(float* rgba, int w, int h, const PostFxSettings& s)
         if (s.bloom > 0.0f)
         {
             bloom.Init(q.w, q.h);
-            const float base = (q.w > q.h ? q.w : q.h) * 0.004f * (s.bloomSize > 0.0f ? s.bloomSize : 1.0f);
+            const float base = rtMaxf(s.fullW, s.fullH) / s.inv * 0.25f * 0.004f * (s.bloomSize > 0.0f ? s.bloomSize : 1.0f);
             const float radii[4] = { 1.0f, 3.0f, 8.0f, 20.0f }, wts[4] = { 0.4f, 0.3f, 0.2f, 0.1f };
             for (int k = 0; k < 4; k++)
             {
@@ -860,7 +861,7 @@ void PostEffects(float* rgba, int w, int h, const PostFxSettings& s)
             glare.Init(g8.w, g8.h);
             GlareTask t;
             t.in = &g8; t.out = &glare; t.spikes = s.glareSpikes;
-            t.len = (int)((g8.w > g8.h ? g8.w : g8.h) * 0.25f * (s.bloomSize > 0.0f ? s.bloomSize : 1.0f));
+            t.len = (int)(rtMaxf(s.fullW, s.fullH) / s.inv * 0.125f * 0.25f * (s.bloomSize > 0.0f ? s.bloomSize : 1.0f));
             if (t.len < 2) t.len = 2;
             t.angle = s.glareAngle * 3.14159265f / 180.0f;
             ParallelRows(t, g8.h);

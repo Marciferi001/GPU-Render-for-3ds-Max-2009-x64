@@ -1,6 +1,6 @@
-# GPU Render 2.1 for 3ds Max 2009 x64
+# GPU Render 3.0 for 3ds Max 2009 x64
 
-A CUDA-accelerated renderer for Autodesk 3ds Max 2009 (64-bit). It renders the whole image on NVIDIA GPUs (built and tested on 2 × Quadro 6000) with ray tracing and path-traced global illumination, for Max's Standard materials, lights and maps and its own GPU PBR Material. If no usable GPU is found, the same code runs on the CPU. Since version 2.0 it does ray tracing and path tracing only: V-Ray support (version 1.0) has been removed. Version 2.1 adds the realism options (bloom, haze, clouds, subsurface scattering and more) and support for newer NVIDIA cards.
+A CUDA-accelerated renderer for Autodesk 3ds Max 2009 (64-bit). It renders the whole image on NVIDIA GPUs (built and tested on 2 × Quadro 6000) with ray tracing and path-traced global illumination, for Max's Standard materials, lights and maps and its own GPU PBR Material. If no usable GPU is found, the same code runs on the CPU. Since version 2.0 it does ray tracing and path tracing only: V-Ray support (version 1.0) has been removed. Version 2.1 adds the realism options (bloom, haze, clouds, subsurface scattering and more) and support for newer NVIDIA cards; version 3.0 adds smoke and fire, fast rendering with thousands of lights, many more of Max's own materials, toon rendering, 360 degree pictures and continuing a stopped render.
 
 ![The test scene at 2560 × 1440 with global illumination (path tracing), rendered on 2 × Quadro 6000.](img/gi_1440p.jpg)
 
@@ -51,6 +51,33 @@ Because the directions are random, each sample is an estimate. Averaging many sa
 ---
 
 # 1. Changelog
+
+### Version 3.0 — Smoke and fire, faster, tidier
+- **Smoke and fire (voxel volumes):** real three-dimensional smoke that light passes through, casts soft shadows and glows where it burns. Two sources: files exported from Blender (`scripts\GPURender_Blender_Smoke.py`), and Max's own particles (Particle Flow, Super Spray, PArray and the others). `scripts\GPURender_Smoke.ms` sets both up. See *Smoke and fire* in chapter 4.
+- **Material library** (`scripts\GPURender_Materials.ms`): over 50 ready-made GPU PBR Materials - metals, glass and liquids, car paint, stone, wax and skin, cloth, hair, soap bubbles, glowing lights. Pick one and put it on the selection or into the Material Editor.
+- **Smaller GPU programs:** the GPU program is now built in three sizes, and each render uses the smallest one that has everything the scene needs. Scenes without the realism options no longer pay for them: on the Quadro 6000 the benchmark scene takes 1.21 s instead of 1.41 s in 2.1, with a bit-identical image. The log's "GPU program" line says which was used. Heavy scenes with the realism options are faster too, 2.1 against 3.0 on two Quadro 6000 cards: a room with Global Illumination 37.7 and 22.1 s, wax 48.8 and 12.6 s, a glass of drink 140.7 and 77.8 s. On an RTX 5080 wax takes 0.73 s instead of 1.28 s, but the room (1.40 instead of 1.07 s) and the drink (3.7 instead of 3.2 s) are slower than in 2.1.
+- **Hundreds or thousands of lights:** from 512 lights on, GPU Render sorts them into a tree and finds the ones that matter for each point without looking at all of them. Measured on the CPU with 2,000 lights: 0.17 s, against 4.55 s with every light and 1.69 s with the 2.1 method, at the same average brightness but with more noise per sample. On 2 x Quadro 6000 a scene with 3,000 shadowed lights takes 5.6 s; testing every light takes 25.9 s with only 500 of them.
+- **Continue a stopped render** (check box, `continueRender`): a render ended by Stop, Esc or the time limit is kept, also when Max is closed. Rendering the same scene and view again goes on where it stopped.
+- **Glass shadows:** clear glass now casts a proper shadow without Caustics: light is lost by reflection, and curved glass (balls, tumblers) is darker towards the edge. Flat panes stay clear. **Images with curved glass change**: they get somewhat darker.
+- **Clouds** now cast shadows on the ground and on objects, and the smooth bright arcs at some cloud rims are gone. Images with clouds change.
+- **Output colour curves and Color Correction's Advanced lightness** now run on the GPU per pixel.
+- **Environment photos** are converted once and kept on disk (`%TEMP%\gpurender_sky_*.bin`, the last four), so the first render after starting Max no longer waits for them (0.2 s instead of about 11 s).
+- **More of Max's materials:** Arch & Design, Architectural, Raytrace, Blend, Double Sided, Top/Bottom, Composite, Shellac, Shell and Matte/Shadow. See *Max's other materials* in chapter 4.
+- **Outlines** (toon lines) around objects and along creases, with width, colour and angle.
+- **Arch & Design, the rest:** round corners, ambient occlusion, distance falloff, rough diffuse, thin-walled, "Skip reflections on inside", and maps for reflection colour and glossiness, transparency colour and glossiness, translucency and additional colour.
+- **Ink 'n Paint**, mental ray's **Car Paint** and its **SSS Fast, Fast Skin and Physical** materials.
+- **GPU PBR Material:** metal flakes, thin film (soap bubbles, oil) and hair shading (soft or realistic).
+- **360 degree pictures**, single or one per eye for VR glasses.
+- **Demo scenes** (`scripts\GPURender_Demos.ms`): materials, a campfire, a toon scene and a 360 degree room, built with one click.
+- **Subsurface scattering** (wax, skin) renders much faster: the light's steps inside the object no longer go through the whole scene.
+- **Volume Fog's noise** now has Scanline's size, contrast and density.
+- **Fire lights the scene:** the fire of smoke volumes and Max's Fire Effect is also a light, as bright as the fire looks, with GI on or off. **Scenes with fire change**; brightness 0 gives the old look.
+- **Light mixer:** render once, then change every light's brightness without tracing again.
+- **Shadow and Velocity** render elements; **moving lights** in motion blur.
+- **Fixes from a long bug hunt** (some 200 awkward scenes compared with Scanline): lights now follow their Exclude / Include lists, Affect Diffuse / Specular, Projector Map, shadow colour and density and 2-Sided Shadows (without GI); cameras their Clipping Planes; orthographic cameras show the right part; Standard materials follow Wire, Faceted, Face Map, Falloff opacity and 2-Sided; Max's Render Effects (Blur, Lens Effects, ...) are applied to the picture; ActiveShade follows hiding, undo and the background colour, and stays stable when a script deletes objects without undo; Noise in the Bump slot follows its Size with UV coordinates too; the Metal shader matches Scanline; the ocean script works with no wind; bitmaps follow Cropping / Placement; maps in the Self-Illumination, Specular Color and Glossiness slots work; Checker, Gradient, Tiles and other 2D maps bump the right way round (they were inverted) with sharp edges; see-through Standard surfaces keep their highlights; objects without mapping coordinates get them when a map needs them, as in Scanline; empty Multi/Sub-Object slots are black; the Top view shows scenes above the ground; a scene whose lights are all off is dark. **Single-sided surfaces seen from behind are now invisible, as in Max**: switch on the material's 2-Sided to see them.
+- **ActiveShade** uses TurboSmooth and MeshSmooth's render iterations.
+- **Source:** `gpurender.cpp` and `export.cpp` are split into smaller files (see README).
+- The plugin and the `gpurender_cuda*.dll` files must be replaced together; scene files (`.grs`) from 2.1 do not load.
 
 ### Version 2.1 — Realism
 - **Image effects** on the finished image (all off by default, set with `GPURender.setOption`, saved with the scene): `bloom` (0–0.5) and `bloomSize`, `glare` (0–0.5) with `glareSpikes` and `glareAngle` (star spikes on bright points), `chromaticAberration` (±0.05), `lensDistortion` (±0.5; − = barrel), `filmGrain` (0–1), `filmic` 1 (ACES-like highlight roll-off; only when no exposure control is set).
@@ -142,7 +169,7 @@ Because the directions are random, each sample is an estimate. Averaging many sa
 - Max's Scatter compound object is still exported as one merged mesh (Max does not expose its copies); the GPU Render Scatter script places real instances instead.
 
 ### Version 2.0 update — Atmosphere: Max's Fog
-- **Fog (Environment > Atmosphere > Fog)** renders on the GPU: Standard fog (linear or exponential, over the camera's Environment Ranges, Fog Background on or off) and Layered fog (top, bottom, density, falloff top / bottom / none). Several Fog effects stack in the Environment's order (up to 4).
+- **Fog (Environment > Atmosphere > Fog)** renders on the GPU: Standard fog (linear or exponential, over the camera's Environment Ranges, Fog Background on or off) and Layered fog (top, bottom, density, falloff top / bottom / none). Several Fog effects stack in the Environment's order. All atmosphere effects together (Fog, Volume Fog, Volume Light, Fire): up to 32 per scene, and up to 2 gizmos for each; the log names the ones left out.
 - Matches Scanline: the formulas were measured from Scanline renders. Standard fog matches them to 0.0001; layered fog matches except within a few pixels of the horizon, where GPU Render's antialiasing averages the fast change in fog (up to 0.2 there, under 0.01 elsewhere).
 - Fog applies to camera rays and to reflections and refractions (a lake reflects hazy hills), not to light bouncing between surfaces. As in Scanline, Fog Background off leaves the background itself clear but still fogs the sky seen in reflections.
 - **Fog's Environment Color Map and Opacity Map:** baked like the environment (screen-mapped maps per pixel, others by direction); the colour map gives the fog's colour; the opacity map scales standard fog's amount and layered fog's density, as Scanline does (both measured to match).
@@ -221,7 +248,7 @@ Because the directions are random, each sample is an estimate. Averaging many sa
 ### Version 2.0 update — Render elements
 - GPU Render now fills in Max's own **render elements** (Render Setup → Render Elements): Diffuse (lit, or plain colour with its Lighting box off), Specular, Reflection, Refraction, Self-Illumination, Background, Lighting, Z Depth, Alpha, Object ID and Material ID.
 - Diffuse, Specular, Reflection, Refraction, Self-Illumination and Background add up to the rendered image. With the denoiser on they are denoised too, and then add up to within a fraction of a percent.
-- Elements GPU Render cannot make (Shadow, Matte, Atmosphere, Blend, Ink, Paint, Velocity) are greyed out, listed in the log and in Check scene, and left empty.
+- Elements GPU Render cannot make (Matte, Atmosphere, Blend, Ink, Paint; before 3.0 also Shadow and Velocity) are greyed out, listed in the log and in Check scene, and left empty.
 - No cost when no elements are used. With path-traced elements, each pixel needs 84 more bytes of GPU memory.
 - The plugin and the CUDA DLL must be rebuilt together (interface version 12).
 
@@ -405,7 +432,8 @@ All settings are on **Render Setup > Renderer > GPU Render** and are saved with 
 | Antialiasing (samples per side) | Grid of samples per pixel (2 = 2 × 2). Also multiplies with Paths. | 2 for previews, 3–4 for finals |
 | Max reflection/refraction depth | How many mirror/glass bounces are followed. | 6; 8–10 for lots of glass |
 | Area light samples | Shadow samples per area light per shading point. | 4; more for very soft shadows |
-| Many-light picks (MAXScript `manyLightPicks`) | With more than twice this many lights, only this many are shadow-tested per shading point, chosen by brightness. 0 = all. | 8 |
+| Many-light picks (MAXScript `manyLightPicks`) | With more than twice this many lights, only this many are shadow-tested per shading point, chosen by brightness. 0 = all. From 512 lights on this is the number tried per point in the light tree (0 = 8). | 8 |
+| Continue a stopped render (`continueRender`) | Keeps a stopped render; rendering the same scene and view again goes on with it. | On for long stills |
 | Global illumination | Path-traced bounce light, sky and environment lighting. | On for realistic lighting |
 | Diffuse bounces | How many times light bounces between surfaces. | 2–3 |
 | Paths per AA sample | Paths traced per antialiasing sample (more = less noise). Also used for glossy reflections with GI off. | 4 previews, 8–16 finals |
@@ -442,7 +470,7 @@ The second rollup on the same tab (closed at first). Everything here is off by d
 | Distort % | `lensDistortion` | Bends the image; negative = barrel (wide-angle lens). | -5 to 5 % |
 | Low-noise sampling | `lowNoiseSampling` | Spreads the samples evenly: less noise in the same time (12 % less in a sunny test scene on the GPU). | On |
 | Firefly clamp on bounce light only | `clampBounceOnly` | Highlights and lamps keep their full brightness; only bounce light is limited. | On with bloom or glare |
-| Caustics | `caustics` | Bright patterns of light focused by glass and shiny metal, and a real shadow under clear glass. | Off; on for glass close-ups |
+| Caustics | `caustics` | Bright patterns of light focused by glass and shiny metal, with the exact shadow of the glass around them. | Off; on for glass close-ups |
 | Max bounces | `giMaxBounces` | Light paths may go on past Diffuse bounces, up to this many. 0 = off. | 8-12 for interiors |
 | Fade dist | `aerialDistance` | Far objects fade towards the sky colour; 63 % at this distance (scene units). 0 = off. | About the distance to the farthest objects |
 | Haze (/1000) | `mediumDensity` | Haze or dust that scatters light (sun shafts), per 1000 units. Needs Global illumination. | 1-4 for a 6 m room in centimetres; 0.1-0.3 for a view 4000 units deep |
@@ -475,7 +503,7 @@ Create Max's **Daylight** system with **IES Sun** and **IES Sky**. The sun works
 
 ### Max's exposure controls
 
-Choose one in **Rendering > Environment > Exposure Control** (Logarithmic, Automatic, Linear, Pseudo Color, mr Photographic). GPU Render applies it to the finished image, after **Exposure (stops)**. mr Photographic is GPU Render's own version of mental ray's, Saturation and Vignetting included; with mr Sun and mr Sky it is the natural choice, as in mental ray (EV 15 for a sunny day). Automatic and Linear look at the finished render to set the exposure; **Process Background** decides whether the background is mapped too. The log names the control. Render elements are not exposure-controlled.
+Choose one in **Rendering > Environment > Exposure Control** (Logarithmic, Automatic, Linear, Pseudo Color, mr Photographic). GPU Render applies it to the finished image, after **Exposure (stops)**. mr Photographic is GPU Render's own version of mental ray's, Saturation and Vignetting included; with mr Sun and mr Sky it is the natural choice, as in mental ray (EV 15 for a sunny day). Automatic and Linear look at the finished render to set the exposure; **Process Background** decides whether the background is mapped too. The log names the control. Render elements are not exposure-controlled. Automatic and Linear measure the picture their own way, so it can come out some 10 levels (of 255) darker than Scanline's; raise Brightness or use Logarithmic.
 
 ### Getting a clean image
 
@@ -521,6 +549,9 @@ Create a **Skylight**; with GI on its colour and multiplier light the scene from
 9. **Clear coat** (0–1) and **coat rough** add a thin glossy layer on top: car paint, varnished wood.
 10. **SSS dist** makes light spread inside the material: wax, skin, soap, marble. It is the mean distance light travels inside, in scene units; the Base Color sets the colour. 0 = off. It needs a closed mesh and takes longer to render.
 11. **Dispersion** (with Transmission) splits light into colours: 0.044 for diamond.
+12. **Flakes** (0-1) puts metal flakes under the surface, for metallic car paint: 0.3-0.5 with Clear coat 1. **Flake size** is in scene units; real flakes are a few tenths of a millimetre, so from a distance they only make the paint shimmer.
+13. **Film (nm)** is the thickness of a thin film, which shines in rainbow colours: 300-500 for soap or oil, 0 = off. **Film varies** makes it uneven. A soap bubble: Transmission 1, IOR 1, Film 420.
+14. **Hair** shades strands: 1 soft, 2 realistic (light also shines through them). For hair that is real geometry (thin strips or tubes); Roughness is how wide the shine is, 0.3-0.4 for hair. The same material on the skin under the hair shades the skin normally.
 12. **Nest priority** is for glass, liquids and ice that touch; see *Drinks and liquids in glass* below.
 
 ### Normal maps in Standard materials
@@ -551,7 +582,85 @@ Ice nearly disappears in water, as it does in reality.
 1. Use a **directional light** (or mr Sun) as the sun; the brightest one lights the clouds.
 2. Open **GPU Render: Realism** and set **Clouds %** to 10–25. At 50 the sky is nearly overcast.
 3. Check that the **system unit scale** is right: the cloud heights are in metres.
-4. Change **seed** for another sky. The clouds also show in mirrors and water, but cast no shadows on the ground.
+4. Change **seed** for another sky. The clouds also show in mirrors and water, and shade the ground below them.
+
+### Smoke and fire
+
+Run `scripts\GPURender_Smoke.ms` (MAXScript → Run Script) for the settings window. The settings are kept with each object and saved with the scene.
+
+**From Blender**
+
+1. Bake a smoke simulation (Domain, cache format OpenVDB), or use a Volume object with a `.vdb` file or sequence.
+2. Open `scripts\GPURender_Blender_Smoke.py` in Blender's Text Editor and press **Run Script**. Select the Domain or Volume, open the **GPU Render** tab in the 3D view's sidebar (N key), choose a folder and frames, and export. Each frame becomes one `.grv` file.
+3. In Max press **Add volume** and pick one of the files. A wire box shows how far the smoke reaches in the whole sequence; move, turn and scale it like any object. With **Sequence** on, the frame number in the file name follows Max's time; **Frame offset** shifts it. The size comes from Blender in metres, so check Max's system unit scale.
+
+**From particles**
+
+1. Select the particle system (for Particle Flow the PF Source) and press **Selected particles become smoke**. The particles' own shapes are no longer rendered.
+2. Set **Puff radius** to about the distance between neighbouring particles or a little more. **Times larger after 1 s** makes the puffs grow with age.
+3. **Burns for (frames)** makes young particles glow as fire; 0 = smoke only.
+4. **Voxel size** 0 uses a quarter of the radius. Smaller shows more detail and takes more memory; the log gives the size.
+
+**Look**
+
+| Setting | Meaning |
+|---|---|
+| Density | 1 = thick, but light still gets through; 0.2 = thin haze; 5 = nearly solid. For files it goes by the size of the wire box, so it stays the same in every frame |
+| Smoke colour | Light grey for steam, dark for soot |
+| Scatter forward | Above 0 the smoke is brighter with the light behind it |
+| Fire brightness, coolest / hottest fire (K) | How strongly it glows, and its colours: 1100 K is dark red, 2300 K yellow-orange |
+
+Turn on **Global illumination** so light also bounces inside the smoke; without it smoke is lit by the lights only. Fire glows, lights its own smoke and lights the scene, with or without Global illumination (see below). ActiveShade shows smoke too.
+
+**Fire as light:** the fire lights what is around it. Its brightness is in Render Setup, rollup **GPU Render: Outlines, Fire, Light mixer** (`fireLight`, 1 = as bright as the fire looks, 0 = off, more than 1 = brighter than it looks, as on a film set). Max's Fire Effect does the same.
+
+### Max's other materials
+| Material | What GPU Render does with it |
+|---|---|
+| Blend | Both materials mixed by the amount or the mask, with the mixing curve. Up to four mixes inside each other. |
+| Double Sided | Its two materials by side, and Translucency (light from behind through the other side's colour). |
+| Top/Bottom | By the surface's direction, World or Local, with Blend and Position. |
+| Composite | Additive and Mix; Subtractive is mixed in like the others. |
+| Shellac, Shell | Shellac added on top; Shell shows the material set to render. |
+| Matte/Shadow | Shows the background with the shadows that fall on it, also with GI (sky shadows too); Opaque Alpha, Affect Alpha, Shadow Brightness and Color. Not its reflection map. |
+| Arch & Design | As GPU PBR: diffuse, reflectivity with its curve or Fresnel, glossiness, metal, transparency, translucency, glow, rough diffuse, round corners, ambient occlusion, distance falloff, thin-walled; maps for diffuse, bump, cutout, glow, reflection colour and glossiness, transparency colour and glossiness, translucency, additional colour. Not: the other maps, displacement. |
+| Ink 'n Paint | Paint levels, shade, highlight, paint and bump maps, and its ink lines (one width; seen by the camera, not in mirrors). Other maps are ignored. |
+| Car Paint (mental ray) | Colours, base colour map, both highlights, flakes, reflectivity. Not: dirt, glossy reflections. |
+| SSS Fast, Fast Skin, Physical (mental ray) | As GPU PBR with subsurface scattering: the layers' colours and average radius. A map in the overall, front, middle or diffuse colour is multiplied by the layers' colour; the bump map works. With Global Illumination the light really travels inside; without it they are plain surfaces of that colour. |
+| Architectural | As GPU PBR: diffuse, shininess, transparency, IOR, translucency, luminance; diffuse, bump and cutout maps. |
+| Raytrace | Diffuse, reflect, transparency, IOR, luminosity, highlight; diffuse, bump and opacity maps. Not: fluorescence, fog, extra lighting. |
+
+The two materials of a mix share one map channel; if they use different ones, the log says which is used. The log also lists every map or setting that is left out.
+
+### Demo scenes
+Run `scripts\GPURender_Demos.ms` (MAXScript > Run Script) and press a button: **Materials**, **Campfire**, **Toon** or **360 degrees**. The scene is built and GPU Render set up for it; F9 renders it. Keep the script's folder together: it uses `GPURender_Materials.ms` and `GPURender_DemoSmoke.grv`.
+
+![The demo scenes: campfire](img/v3_campfire.jpg)
+![The demo scenes: toon](img/v3_toon.jpg)
+![The demo scenes: materials](img/v3_materials.jpg)
+![The demo scenes: 360 degrees](img/v3_360.jpg)
+
+### Outlines
+Render Setup, rollup **GPU Render: Outlines, Fire, Light mixer**: tick **Draw outlines**, then set the width in pixels, the colour and **creases**: edges sharper than this many degrees inside an object get a line too (180 = only the outer lines). Outlines show in the camera's own view, not in mirrors or through glass. MAXScript: `outlines`, `outlineWidth`, `outlineAngle`, `outlineColor` (as 0xRRGGBB).
+
+### 360 degree pictures
+Render Setup, rollup **GPU Render: Outlines, Fire, Light mixer**, at the bottom: **Picture** 1 renders everything around the camera in one picture, 2 renders one per eye (left eye in the top half) for VR glasses. Set the output size to twice as wide as high for 1 (4096 x 2048), and square for 2 (4096 x 4096). The camera's direction is in the middle; keep the camera level. **Eyes apart** is in scene units, 0 = 65 mm. Depth of field and clipping planes are off, and the Velocity element is empty. MAXScript: `panorama`, `eyeDistance`.
+
+### Light mixer
+1. In the same rollup tick **Keep each light's share when rendering** and render.
+2. Set the brightness of each light in the list. The last row is everything else: sky, glowing objects, background.
+3. **Mix again** shows the result at once, without tracing.
+4. **Put into the lights** multiplies the lights themselves (one Undo step), then render again.
+
+The first seven lights get a row each, further ones share the eighth; copies made as instances share one row. It takes extra memory (about 12 bytes a pixel per light). MAXScript: `GPURender.lightMixNames()`, `GPURender.setLightMix 1 0.5`, `GPURender.getLightMix 1`, `GPURender.remix()`, `GPURender.mixToLights()`.
+
+### Continuing a stopped render
+
+1. Tick **Continue a stopped render** in the GPU Render panel before the first render.
+2. Stop it with Stop or Esc, or give it a **Time limit**.
+3. Render again without changing the scene, the view, the size or the quality settings: it goes on where it stopped. The log says "Continuing the stopped render" and how much was done.
+
+Any change starts from the beginning. Only the last stopped render is kept (`%TEMP%\gpurender_progress.bin`). Not available together with Always render in buckets.
 
 ### Haze and sun shafts
 
@@ -617,10 +726,10 @@ Give an object a self-illuminated Standard material or a GPU PBR Material with e
 ### Procedural maps
 
 - **On the GPU per pixel:** Noise, Checker, Gradient, Mix, Falloff (Towards/Away, Perpendicular/Parallel, Fresnel), Wood, Dent, Marble, Smoke, Cellular, Output, RGB Tint, Color Correction, Composite, Waves, Speckle, Stucco and mental ray's Ambient/Reflective Occlusion — in any slot, nested, and as bump.
-- **Exact match with Max:** Checker, Gradient, Mix, Falloff (except Fresnel, which cannot be checked outside a render), Output (without colour-map curves), RGB Tint, Color Correction (Standard lightness), Composite and Waves. Each is checked against Max at 64 points when the scene is exported; if one differs, the older path is used and the log says so.
+- **Exact match with Max:** Checker, Gradient, Mix, Falloff (except Fresnel, which cannot be checked outside a render), Output (with colour-map curves), RGB Tint, Color Correction (Standard and Advanced lightness), Composite and Waves. Each is checked against Max at 64 points when the scene is exported; if one differs, the older path is used and the log says so.
 - **Same look, not identical:** Noise, Wood, Dent, Marble, Smoke, Cellular, Speckle, Stucco, Gradient's noise option (GPU Render uses its own noise functions).
 - **Ambient occlusion map:** traced with up to 8 rays per shading point, so it is noisy at low sample counts and averages out with more samples; Reflective mode and the include/exclude lists are not used.
-- **Tiles** runs on the GPU: its layout - every row and tile edge, and each tile's colour (Holes, Random Shift, light Fade Variance) - is read from Max's own map, so the mortar stays sharp up close. Every Preset Type and row and column edits run on the GPU; Edge Roughness is left out (edges stay straight - in Max 2009 it is a slight effect). With strong Fade or Color Variance, or maps inside the tiles or mortar, it is baked into an image as before (exact, at bake resolution); with 3D maps inside it, it uses the older per-vertex method. Color Correction's Advanced lightness and Output colour curves also fall back.
+- **Tiles** runs on the GPU: its layout - every row and tile edge, and each tile's colour (Holes, Random Shift, light Fade Variance) - is read from Max's own map, so the mortar stays sharp up close. Every Preset Type and row and column edits run on the GPU; Edge Roughness is left out (edges stay straight - in Max 2009 it is a slight effect). With strong Fade or Color Variance, or maps inside the tiles or mortar, it is baked into an image as before (exact, at bake resolution); with 3D maps inside it, it uses the older per-vertex method. With hundreds of rows on a small object the mortar averages to a darker surface than Scanline's.
 - **Approximations:** Smoke, Cellular.
 - Other 2D maps are baked into images automatically; a map tree containing an unsupported 3D map uses the older per-vertex method. The log names every map and how it was handled.
 
@@ -654,7 +763,7 @@ Textures are the largest part of most scenes on the GPU. In order of preference:
 - **Objects:** everything that moves or rotates during the shutter is blurred, including instances and scattered copies. To exclude an object, untick **Object Properties → Motion Blur → Enabled**.
 - **Camera:** blurs when the render camera moves or turns (rendering a camera view, not a perspective viewport).
 - **Changing shapes:** objects that change shape (Skin, Morpher, animated modifiers or parameters) are blurred along each vertex's path, from the shape at the shutter's start to its end. Not blurred: meshes whose number of faces changes during the shutter (the log says so), and changing shapes with per-vertex 3D maps.
-- **Limits:** moving objects with per-vertex 3D maps (Wood, Marble and similar in the diffuse slot) are not blurred. Lights and glowing objects that move light the scene from where they are at the frame.
+- **Limits:** moving objects with per-vertex 3D maps (Wood, Marble and similar in the diffuse slot) are not blurred. Lights blur as they move; glowing objects that move light the scene from where they are at the frame.
 - Motion blur needs more samples: with GI off, GPU Render takes the **Paths per AA sample** setting anyway while motion blur is in use.
 
 ### Render elements
@@ -673,6 +782,8 @@ Add elements in **Render Setup → Render Elements** as with Scanline; give each
 | Z Depth | White at **Z min**, black at **Z max** (the element's own settings), along the camera's view. |
 | Alpha | Coverage, as in the image's alpha. |
 | Object ID | The object's **Object ID** (Object Properties → G-Buffer) in Max's ID colours, or its wire colour. |
+| Shadow | White where no light arrives, black where all of it does; with GI the sky counts too. |
+| Velocity | How far each point moves on the screen per frame: red right, green up, grey = still. The scale is the element's own Max Velocity; with **Update** it is set to the fastest point. Works with motion blur off. |
 | Material ID | The material's **Material Effects Channel**, in Max's ID colours. |
 
 The first six add up to the image, so they can be adjusted and recombined in compositing. Object ID, Material ID and Z Depth come from one ray through the centre of each pixel, so their edges are not antialiased (as usual for ID passes); cut-out leaves below 50% opacity are seen through.
@@ -698,20 +809,21 @@ The first six add up to the image, so they can be adjusted and recombined in com
 ### Materials
 | Supported | Notes |
 |---|---|
-| Standard | Diffuse, specular, self-illumination, opacity, bump, raytraced reflection/refraction maps |
+| Standard | Diffuse, specular (colour, level and glossiness maps), self-illumination (with map), opacity (with Falloff), bump, raytraced reflection/refraction maps, Wire, Faceted, Face Map, 2-Sided |
+| Blend, Double Sided, Top/Bottom, Composite, Shellac, Shell, Matte/Shadow, Arch & Design, Architectural, Raytrace | See *Max's other materials* |
 | Multi/Sub-Object | By material ID |
 | GPU PBR Material | Full, including absorption, translucency and anisotropy |
 | Translucent Shader (Standard) | Translucent colour and its map (not 3D maps) |
-| Motion blur | Moving and rotating objects, changing shapes, moving camera. Not: meshes whose face count changes, per-vertex 3D maps, moving lights |
-| Render elements | Diffuse, Specular, Reflection, Refraction, Self-Illumination, Background, Lighting, Z Depth, Alpha, Object ID, Material ID, Ambient Occlusion (mental ray's element). Not: Shadow, Matte, Atmosphere, Blend, Ink, Paint, Velocity |
+| Motion blur | Moving and rotating objects, changing shapes, moving camera. Moving lights too. Not: meshes whose face count changes, per-vertex 3D maps |
+| Render elements | Diffuse, Specular, Reflection, Refraction, Self-Illumination, Background, Lighting, Z Depth, Alpha, Object ID, Material ID, Shadow, Velocity, Ambient Occlusion (mental ray's element). Not: Matte, Atmosphere, Blend, Ink, Paint |
 | Instances | Shared on the GPU when they have the same mesh and material; mirrored instances become ordinary triangles. Glowing instances glow, but only non-instanced glowing objects light the scene with GI |
 | V-Ray and other renderers' materials | Not supported: rendered grey, listed in the log and Check scene |
 
 ### Lights
-Omni, spot and direct lights (with decay, attenuation, area shadows), photometric lights (real units, shapes, Uniform Diffuse distribution, IES profiles through the Web distribution), Skylight, Daylight with IES Sun and IES Sky, or mr Sun, mr Sky and mr Physical Sky (Haze, Multiplier, Red/Blue Tint, Saturation, Ground Color; not the sun disc in the background, Horizon Height/Blur or the Perez/CIE sky models). Exposure controls: all of Max's, applied to the finished image. V-Ray lights and shadow types are not supported (skipped, with a warning).
+Omni, spot and direct lights (with decay, attenuation, area shadows, Exclude / Include, Affect Diffuse / Specular, Projector Map, shadow colour and density), photometric lights (real units, shapes, Uniform Diffuse distribution, IES profiles through the Web distribution), Skylight, Daylight with IES Sun and IES Sky, or mr Sun, mr Sky and mr Physical Sky (Haze, Multiplier, Red/Blue Tint, Saturation, Ground Color; not the sun disc in the background, Horizon Height/Blur or the Perez/CIE sky models). Exposure controls: all of Max's, applied to the finished image. V-Ray lights and shadow types are not supported (skipped, with a warning).
 
 ### Environment
-Bitmap (HDR or LDR, spherical or screen) and other Max maps (baked). V-Ray maps are skipped.
+Bitmap (HDR or LDR, spherical or screen) and other Max maps (baked). Haze, clouds, smoke and fire (`.grv` files or particles). V-Ray maps are skipped.
 
 ---
 
@@ -727,6 +839,7 @@ Every render writes `%TEMP%\gpurender_log.txt`: each object, material and map an
 | CPU (CUDA DLL is the wrong version) | The two files are from different builds; copy both from the same build. |
 | CPU (no CUDA device / driver too old) | Install an NVIDIA driver with CUDA 8 support. |
 | GPU failed, used CPU: … | The GPU hit an error (e.g. out of memory); the CPU finished the image. |
+| Volume "…": … not found / skipped | The `.grv` file for this frame is missing or damaged; check the folder and Frame offset. |
 | Scene needs … MB of GPU memory | Set Max texture size (e.g. 2048) or reduce textures. |
 | map …: not on the GPU (…) | The map tree uses something not yet supported; the older method is used. |
 | IES web file …: using a uniform light | The .ies file could not be read; check the path and file. |

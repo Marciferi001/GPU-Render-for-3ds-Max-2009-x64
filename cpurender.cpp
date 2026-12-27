@@ -17,7 +17,7 @@ struct Job
     const RtScene* scene;
     int width, height, aa;
     float* rgba;
-    float* aov;                   // render elements (RT_AOV_COUNT x rgb per pixel), or NULL
+    float* aov;                   // render elements (numAov x rgb per pixel), or NULL
     unsigned char* rowDone;
     volatile LONG nextRow;
     volatile LONG rowsDone;
@@ -36,7 +36,7 @@ void RenderRow(Job& job, int y)
             rtRenderPixel(*job.scene, x, y, job.aa, row + x * 4);
         return;
     }
-    const int na = RT_AOV_COUNT * 3;
+    const int na = job.scene->numAov * 3;
     const int n = rtSamplesPerPixel(*job.scene, job.aa);
     const float inv = 1.0f / (float)n;
     for (int x = 0; x < job.width; x++)

@@ -2,7 +2,7 @@
 rem ===================================================================
 rem  GPU Render - release package
 rem
-rem  Usage:  make_release.bat [version]       (default version: 2.1)
+rem  Usage:  make_release.bat [version]       (default version: 3.0)
 rem
 rem  Run after build.bat and build_cuda.bat. Makes
 rem     Release\GPURender-<version>\        the files below
@@ -11,7 +11,7 @@ rem  with:
 rem     plugins\gpurender.dlr, plugins\gpurender_cuda8.dll (+ _cuda11, _cuda12 if built; the experimental _optix DLL is never packed),
 rem     plugins\grtest.exe and gpurender_bench.grs (scene-file test program and its benchmark)
 rem                                                          (one build: they go together)
-rem     scripts\*.ms                                         (MAXScript tools)
+rem     scripts\*.ms, *.py                                   (MAXScript tools, Blender smoke exporter)
 rem     docs\GPU_Render_Documentation.pdf  (or the .md and its images if there is no PDF)
 rem     LICENSE, NOTICE.md, README.txt, SHA256SUMS.txt
 rem  Release\ is not in git (see .gitignore).
@@ -19,7 +19,7 @@ rem ===================================================================
 setlocal
 pushd "%~dp0"
 set "VER=%~1"
-if "%VER%"=="" set "VER=2.1"
+if "%VER%"=="" set "VER=3.0"
 set "NAME=GPURender-%VER%"
 set "DST=Release\%NAME%"
 
@@ -37,6 +37,8 @@ if exist "build\gpurender_cuda12.dll" copy /y "build\gpurender_cuda12.dll" "%DST
 if exist "build\grtest.exe" copy /y "build\grtest.exe" "%DST%\plugins\" >nul
 if exist "tests\data\gpurender_bench.grs" copy /y "tests\data\gpurender_bench.grs" "%DST%\plugins\" >nul
 copy /y "scripts\*.ms" "%DST%\scripts\" >nul
+copy /y "scripts\*.py" "%DST%\scripts\" >nul
+copy /y "scripts\*.grv" "%DST%\scripts\" >nul
 if exist "docs\GPU_Render_Documentation.pdf" (
     copy /y "docs\GPU_Render_Documentation.pdf" "%DST%\docs\" >nul
 ) else (
@@ -70,8 +72,9 @@ copy /y NOTICE.md "%DST%\" >nul
     echo   command window. Paste the report into the GitHub issue.
     echo.
     echo Scripts
-    echo   scripts\*.ms are MAXScript tools ^(material converter, scatter, ocean^): run them from
+    echo   scripts\*.ms are MAXScript tools ^(demos, material library, converter, scatter, ocean, smoke^): run them from
     echo   MAXScript ^> Run Script, or copy them into Max's scripts folder.
+    echo   GPURender_Blender_Smoke.py runs in Blender: it exports smoke and fire for GPURender_Smoke.ms.
     echo.
     echo Documentation: docs\. Licence: LICENSE; third-party notices: NOTICE.md.
     echo SHA256SUMS.txt lists the files' SHA-256 checksums.
